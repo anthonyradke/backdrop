@@ -139,7 +139,9 @@ function applyFit(p) {
     fit = w && h && w / h < innerWidth / innerHeight ? "contain" : "cover";
   }
   el.style.objectFit = fit;
+  el.scene?.setFit(fit, innerWidth, innerHeight);
 }
+addEventListener("resize", () => { if (cur && el?.scene) applyFit(cur); });
 
 // A full-size frame of the wallpaper becomes the system wallpaper underneath, so the desktop
 // matches before the player starts. A separate element does the grab so the visible one is never

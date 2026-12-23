@@ -155,6 +155,10 @@ WE.sampleAnimation = function (anim, time) {
 
 // ---------- GPU helpers ----------
 
+function readsScene(name) {
+  return name === "_rt_FullFrameBuffer" || name === "_rt_MipMappedFrameBuffer";
+}
+
 class Target {
   constructor(gl, width, height, float) {
     this.gl = gl;
@@ -720,7 +724,6 @@ WE.Scene = class {
     gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, this.fbWidth, this.fbHeight);
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.sceneTarget.fb);
     gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, this.depthBuffer);
-    this.snapshot = new Target(gl, this.fbWidth, this.fbHeight, this.hdr);
     this.white = solidTexture(gl, [255, 255, 255, 255]);
     this.black = solidTexture(gl, [0, 0, 0, 0]);
     this.normal = solidTexture(gl, [128, 128, 255, 255]);
@@ -942,6 +945,12 @@ WE.Scene = class {
     const resolved = WE.resolveCombos(source.meta, set, given);
     if (layer.puppet !== undefined || layer.model?.puppet) { /* skinning is switched on by the puppet code */ }
     const program = await this.program(source, resolved);
+    // A shader sampling the background can pull pixels in from outside the visible area.
+    // Slot zero can also be forwarded to another pass as its previous input.
+    for (const [i, t] of Object.entries(textures)) {
+      if (readsScene(t.rt) && (i === "0" || program.uniforms[`g_Texture${i}`])) this.needsFullScene = true;
+    }
+    if (Object.values(binds || {}).some(readsScene)) this.needsFullScene = true;
     const constants = [];
     const lower = (o) => Object.fromEntries(Object.entries(o || {}).map(([k, v]) => [k.toLowerCase(), v]));
     const fromMat = lower(mat.constantshadervalues), fromOv = lower(override?.constantshadervalues);
@@ -1011,6 +1020,7 @@ WE.Scene = class {
   sceneCopy() {
     const gl = this.gl;
     if (this.snapshotFrame === this.frame && this.snapshotDraws === this.draws) return this.snapshot;
+    this.snapshot ||= new Target(gl, this.fbWidth, this.fbHeight, this.hdr);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.sceneTarget.fb);
     gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.snapshot.fb);
     gl.blitFramebuffer(0, 0, this.fbWidth, this.fbHeight, 0, 0, this.fbWidth, this.fbHeight, gl.COLOR_BUFFER_BIT, gl.NEAREST);
@@ -1019,12 +1029,11 @@ WE.Scene = class {
     return this.snapshot;
   }
 
-  resolveSlot(p, ref, dest) {
+  resolveSlot(p, ref) {
     if (ref?.rt) {
       const name = ref.rt;
-      if (name === "_rt_FullFrameBuffer" || name === "_rt_MipMappedFrameBuffer") return this.sceneCopy();
-      const t = p.fbos?.get(name) ?? this.namedTarget(name);
-      return t;
+      if (readsScene(name)) return this.sceneCopy();
+      return p.fbos?.get(name) ?? this.namedTarget(name);
     }
     return ref;
   }
@@ -1042,8 +1051,17 @@ WE.Scene = class {
       }
     }
     let t0 = null;
+    gl.useProgram(prog.prog);
     for (const [i, ref] of Object.entries(slots)) {
-      let t = this.resolveSlot(p, ref, dest);
+      // Shader metadata includes defaults from disabled branches. Resolving one of those can
+      // copy the entire scene for every particle system, even with refraction switched off.
+      const name = `g_Texture${i}`;
+      if (readsScene(ref?.rt) && !u[name]) {
+        const res = u[`${name}Resolution`];
+        if (res) gl.uniform4f(res.loc, this.fbWidth, this.fbHeight, this.fbWidth, this.fbHeight);
+        continue;
+      }
+      let t = this.resolveSlot(p, ref);
       if (t === dest) t = this.black;
       if (+i === 0) t0 = t;
       bound.push([+i, t]);
@@ -1052,7 +1070,6 @@ WE.Scene = class {
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
     gl.viewport(0, 0, dest.width, dest.height);
-    gl.useProgram(prog.prog);
     applyBlend(gl, o.blend);
     for (const [i, t] of bound) {
       gl.activeTexture(gl.TEXTURE0 + i);
@@ -1093,10 +1110,16 @@ WE.Scene = class {
     this.spriteUniforms(u, t0, l);
     for (const c of p.constants) set(c.name, c.value);
     if (o.set) o.set(set);
-    if (o.geometry) o.geometry.draw(this, p, o);
-    else {
-      gl.bindVertexArray(this.quadVao);
-      gl.drawArrays(gl.TRIANGLES, 0, 6);
+    const clip = toScene && this.clip;
+    if (clip) gl.enable(gl.SCISSOR_TEST);
+    try {
+      if (o.geometry) o.geometry.draw(this, p, o);
+      else {
+        gl.bindVertexArray(this.quadVao);
+        gl.drawArrays(gl.TRIANGLES, 0, 6);
+      }
+    } finally {
+      if (clip) gl.disable(gl.SCISSOR_TEST);
     }
   }
 
@@ -1186,7 +1209,21 @@ ${fs}`]]) {
     this.parallax[1] += (ty - this.parallax[1]) * k;
   }
 
-  renderAt(time) {
+  // CSS cover centers the canvas. Keep its projection and resolution, but skip shading the
+  // margins it crops away (often most of a landscape scene on a portrait display).
+  setFit(fit, width, height) {
+    this.crop = null;
+    if (fit === "cover" && width > 0 && height > 0) {
+      const scale = Math.min(this.fbWidth / width, this.fbHeight / height);
+      // Leave a border for filtering and rounding at the edges of the display.
+      const x = Math.max(0, Math.floor((this.fbWidth - width * scale) / 2) - 2);
+      const y = Math.max(0, Math.floor((this.fbHeight - height * scale) / 2) - 2);
+      if (x || y) this.crop = [x, y, this.fbWidth - 2 * x, this.fbHeight - 2 * y];
+    }
+    if (this.running && this.paused && this.clip) this.renderAt(this.time, true);
+  }
+
+  renderAt(time, full = false) {
     const gl = this.gl;
     this.dt = Math.max(0, time - this.time);
     this.time = time;
@@ -1219,6 +1256,8 @@ ${fs}`]]) {
     gl.clearColor(c[0], c[1], c[2], 1);
     gl.depthMask(true);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+    this.clip = !full && !this.bloom && !this.needsFullScene && this.crop;
+    if (this.clip) gl.scissor(...this.clip);
     this.draws = 0;
     for (const l of this.order) {
       try { l.render(); } catch (e) { this.warn(`render "${l.name}": ${e.message}`); l.render = () => {}; }
@@ -1277,7 +1316,7 @@ ${fs}`]]) {
 
   // A JPEG of the current frame. The canvas only holds a frame right after drawing one.
   frameDataUrl() {
-    this.renderAt(this.time);
+    this.renderAt(this.time, true);
     return this.canvas.toDataURL("image/jpeg", 0.9);
   }
 
