@@ -495,6 +495,20 @@ WE.resolveCombos = function (meta, set, textures) {
 // Attribute slots are fixed so a mesh works with any program.
 WE.ATTRIB = { a_Position: 0, a_TexCoord: 1, a_TexCoordVec4: 1, a_Color: 2, a_TexCoordC2: 3, a_TexCoordVec4C1: 4, a_BlendIndices: 5, a_BlendWeights: 6, a_Normal: 7, a_Tangent4: 8 };
 
+// A scratch pass may leave old pixels behind if it discards fragments or moves vertices.
+// Recognize only direct quad positions. The base pass needs the projection to cover its
+// target, while later passes already have clip-space vertices.
+function quadPosition(vert, frag) {
+  if (/\bdiscard\b/.test(frag) || vert.match(/\bgl_Position\b/g)?.length !== 1) return null;
+  const rhs = vert.match(/\bgl_Position\s*=\s*([^;]+);/)?.[1];
+  if (!rhs) return null;
+  const pos = rhs.replace(/\s+/g, "").replace(/\b([01])\.0*(?![\w.])/g, "$1")
+    .replace(/vec4\(a_Position(?:\.xy,0)?,1\)/, "a_Position");
+  if (pos === "mul(a_Position,g_ModelViewProjectionMatrix)" || pos === "g_ModelViewProjectionMatrix*a_Position") return "projected";
+  if (pos === "a_Position") return "clip";
+  return null;
+}
+
 WE.buildProgram = function (gl, source, combos) {
   const defines = {};
   for (const [k, v] of Object.entries(combos)) defines[k] = v;
@@ -533,7 +547,7 @@ WE.buildProgram = function (gl, source, combos) {
   }
   const attribs = {};
   for (let i = 0, c = gl.getProgramParameter(prog, gl.ACTIVE_ATTRIBUTES); i < c; i++) attribs[gl.getActiveAttrib(prog, i).name] = true;
-  return { prog, uniforms, attribs, source, combos };
+  return { prog, uniforms, attribs, source, combos, quadPosition: quadPosition(vertBody, fragBody) };
 };
 
 function firstError(log) {
