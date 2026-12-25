@@ -10,29 +10,94 @@
   "use strict";
   if (window.__backdrop) return;
   const state = { paused: false, muted: true, volume: 0.5 };
-  const media = () => document.querySelectorAll("audio, video");
   const tell = (msg) => { try { window.parent.postMessage({ backdropShim: msg }, "*"); } catch {} };
 
   // ---------- sound and pausing ----------
 
-  // Sound follows Backdrop's setting whether or not the page listens for it.
-  function applySound() {
-    for (const m of media()) {
-      m.muted = state.muted;
-      if (!state.muted) m.volume = state.volume;
+  // Hold pending animation callbacks across a pause, including those requested while
+  // paused. Each one keeps its cancellation handle and gets a native timestamp on resume.
+  const request = window.requestAnimationFrame.bind(window);
+  const cancel = window.cancelAnimationFrame.bind(window);
+  const pending = new Map();
+  // Some pages request frames from a timer even while paused. Keep the existing loops,
+  // but don't build up hours of extra callbacks to run on the first frame back.
+  const MAX_PAUSED_FRAMES = 256;
+  let serial = 0;
+  window.requestAnimationFrame = (callback) => {
+    if (typeof callback !== "function") return request(callback);
+    const id = ++serial;
+    if (state.paused && pending.size >= MAX_PAUSED_FRAMES) return id;
+    const job = { run(time) {
+      if (!pending.delete(id)) return;
+      callback.call(window, time);
+    } };
+    pending.set(id, job);
+    if (!state.paused) job.handle = request(job.run);
+    return id;
+  };
+  window.cancelAnimationFrame = (id) => {
+    const job = pending.get(+id);
+    if (!job) return;
+    pending.delete(+id);
+    if (job.handle != null) cancel(job.handle);
+  };
+  function pauseFrames(paused) {
+    // A page with its own pause listener may rely on its last tick to end its loop,
+    // then start a fresh one on resume. Let that tick run once.
+    if (paused && typeof listener?.setPaused === "function") return;
+    for (const job of pending.values()) {
+      if (paused) { cancel(job.handle); job.handle = null; }
+      else if (job.handle == null) job.handle = request(job.run);
     }
   }
+
+  // A page can also play a detached new Audio(). Keep track only while it's playing,
+  // and resume only media that was active or explicitly asked to start during a pause.
+  const playing = new Set(), held = new Map();
   const play = HTMLMediaElement.prototype.play;
+  const pause = HTMLMediaElement.prototype.pause;
+  function applySound(m) {
+    m.muted = state.muted || state.paused;
+    if (!state.muted) m.volume = state.volume;
+  }
+  function forget() { if (this.paused || this.ended || this.error) playing.delete(this); }
+  function hold(m) {
+    if (!held.has(m)) held.set(m, { connected: m.isConnected });
+    if (!m.paused) pause.call(m);
+    playing.delete(m);
+    return held.get(m);
+  }
   HTMLMediaElement.prototype.play = function () {
-    this.muted = state.muted;
-    return play.call(this);
+    applySound(this);
+    if (state.paused) {
+      const wait = hold(this);
+      return wait.promise ??= new Promise((resolve, reject) => { wait.resolve = resolve; wait.reject = reject; });
+    }
+    const result = play.call(this);
+    if (!this.paused && !playing.has(this)) {
+      playing.add(this);
+      for (const type of ["pause", "ended", "emptied", "error"]) this.addEventListener(type, forget);
+    }
+    return result;
   };
+  HTMLMediaElement.prototype.pause = function () {
+    held.get(this)?.reject?.(new DOMException("Playback cancelled", "AbortError"));
+    held.delete(this);
+    return pause.call(this);
+  };
+  // Autoplay doesn't go through the play() method.
+  document.addEventListener("play", (e) => {
+    if (!(e.target instanceof HTMLMediaElement)) return;
+    applySound(e.target);
+    if (state.paused) hold(e.target);
+  }, true);
   const contexts = new Set();
   const AC = window.AudioContext;
   if (AC) {
     window.AudioContext = function (...args) {
       const ctx = new AC(...args);
       contexts.add(ctx);
+      ctx.addEventListener("statechange", () => { if (ctx.state === "closed") contexts.delete(ctx); });
       if (state.muted || state.paused) ctx.suspend().catch(() => {});
       return ctx;
     };
@@ -42,19 +107,28 @@
   function onState(s) {
     const was = { ...state };
     Object.assign(state, s);
-    applySound();
-    for (const ctx of contexts) {
-      if (state.muted || state.paused) ctx.suspend().catch(() => {});
-      else ctx.resume().catch(() => {});
+    if (state.paused !== was.paused || state.muted !== was.muted || state.volume !== was.volume) {
+      for (const m of new Set([...document.querySelectorAll("audio, video"), ...playing])) {
+        applySound(m);
+        if (state.paused && !m.paused) hold(m);
+      }
+    }
+    if ((state.muted || state.paused) !== (was.muted || was.paused)) {
+      for (const ctx of contexts) {
+        if (state.muted || state.paused) ctx.suspend().catch(() => {});
+        else ctx.resume().catch(() => {});
+      }
     }
     if (state.paused !== was.paused) {
-      for (const m of media()) {
-        if (state.paused) {
-          if (!m.paused) { m.dataset.backdropPaused = "1"; m.pause(); }
-        } else if (m.dataset.backdropPaused) {
-          delete m.dataset.backdropPaused;
-          m.play().catch(() => {});
+      pauseFrames(state.paused);
+      measure(!state.paused);
+      if (!state.paused) {
+        for (const [m, wait] of held) {
+          if (wait.connected && !m.isConnected) wait.reject?.(new DOMException("Media removed", "AbortError"));
+          else if (wait.resolve) wait.resolve(m.play());
+          else m.play().catch(() => {});
         }
+        held.clear();
       }
       call("setPaused", state.paused);
     }
@@ -93,7 +167,7 @@
   window.wallpaperRegisterAudioListener = (cb) => {
     if (typeof cb !== "function") return;
     audioListeners.push(cb);
-    tell({ wantsAudio: true });
+    if (audioListeners.length === 1) tell({ wantsAudio: true });
   };
   function onAudio(levels) {
     if (!Array.isArray(levels) || state.paused) return;
@@ -103,10 +177,11 @@
   // ---------- media ----------
 
   const mediaListeners = { properties: [], thumbnail: [], playback: [], status: [], timeline: [] };
+  let wantsMedia = false;
   const register = (kind) => (cb) => {
     if (typeof cb !== "function") return;
     mediaListeners[kind].push(cb);
-    tell({ wantsMedia: true });
+    if (!wantsMedia) { wantsMedia = true; tell({ wantsMedia }); }
   };
   window.wallpaperRegisterMediaPropertiesListener = register("properties");
   window.wallpaperRegisterMediaThumbnailListener = register("thumbnail");
@@ -129,6 +204,7 @@
   function thumbnail(src) {
     const img = new Image();
     img.onload = () => {
+      if (now?.cover !== src) return;
       let color = [0, 0, 0];
       try {
         const c = document.createElement("canvas");
@@ -149,17 +225,30 @@
 
   // Frames the page draws and time it spends in long tasks, sent every 10 s while it plays, so the
   // library can say how heavy the wallpaper is.
-  let frames = 0, busy = 0, since = performance.now();
-  const count = () => { frames++; requestAnimationFrame(count); };
-  requestAnimationFrame(count);
+  let frames, busy, since, counter, timer, observer;
+  const count = () => { frames++; counter = request(count); };
   try {
-    new PerformanceObserver((list) => { for (const e of list.getEntries()) busy += e.duration; }).observe({ type: "longtask", buffered: false });
+    observer = new PerformanceObserver((list) => { for (const e of list.getEntries()) busy += e.duration; });
   } catch {}
-  setInterval(() => {
-    const secs = (performance.now() - since) / 1000;
-    if (!state.paused && secs > 0) tell({ stats: { fps: frames / secs, busy: busy / secs } });
-    frames = 0; busy = 0; since = performance.now();
-  }, 10000);
+  function measure(active) {
+    if (!active) {
+      cancel(counter);
+      clearInterval(timer);
+      observer?.disconnect();
+      return;
+    }
+    frames = busy = 0;
+    since = performance.now();
+    counter = request(count);
+    try { observer?.observe({ type: "longtask", buffered: false }); } catch {}
+    timer = setInterval(() => {
+      const end = performance.now(), secs = (end - since) / 1000;
+      if (secs > 0) tell({ stats: { fps: frames / secs, busy: busy / secs } });
+      frames = busy = 0;
+      since = end;
+    }, 10000);
+  }
+  measure(true);
 
   // ---------- messages ----------
 
@@ -172,7 +261,7 @@
     const handler = handlers[msg.type || "state"];
     if (handler) handler(msg.type ? msg.data : msg);
   });
-  const ready = () => tell({ ready: true });
+  const ready = () => tell({ ready: true, wantsAudio: audioListeners.length > 0, wantsMedia });
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", ready, { once: true });
   else ready();
 })();
