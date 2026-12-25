@@ -30,14 +30,8 @@ function hsv(h, s, v) {
   return [[v, t, p], [q, v, p], [p, v, t], [p, q, v], [t, p, v], [v, p, q]][i % 6];
 }
 
-// Smooth pseudo-random flow, for turbulence.
-function flow(x, y, z, t) {
-  return [
-    Math.sin(y * 1.3 + t) + Math.sin(z * 0.7 + t * 1.3) + Math.cos(y * 2.1 - t * 0.7),
-    Math.sin(z * 1.1 + t * 0.9) + Math.sin(x * 1.7 - t) + Math.cos(z * 1.9 + t * 1.1),
-    Math.sin(x * 0.9 - t * 1.2) + Math.sin(y * 1.5 + t * 0.8) + Math.cos(x * 2.3 + t),
-  ];
-}
+// The first component of the turbulence field is also used as scalar noise.
+const flowX = (y, z, t) => Math.sin(y * 1.3 + t) + Math.sin(z * 0.7 + t * 1.3) + Math.cos(y * 2.1 - t * 0.7);
 
 const initializers = {
   lifetimerandom(d) { const a = num(d.min, 1), b = num(d.max, a), e = num(d.exponent, 1); return (p) => { p.lifetime = shaped(a, b, e); }; },
@@ -57,11 +51,11 @@ const initializers = {
   },
   rotationrandom(d) {
     const a = vec(d.min), b = vec(d.max, [0, 0, Math.PI * 2]);
-    return (p) => { p.rot = [rnd(a[0], b[0]), rnd(a[1], b[1]), rnd(a[2], b[2])]; };
+    return (p) => { for (let i = 0; i < 3; i++) p.rot[i] = rnd(a[i], b[i]); };
   },
   angularvelocityrandom(d) {
     const a = vec(d.min), b = vec(d.max);
-    return (p) => { p.spin = [rnd(a[0], b[0]), rnd(a[1], b[1]), rnd(a[2], b[2])]; };
+    return (p) => { for (let i = 0; i < 3; i++) p.spin[i] = rnd(a[i], b[i]); };
   },
   turbulentvelocityrandom(d) {
     const s0 = num(d.speedmin, 100), s1 = num(d.speedmax, 250), scale = num(d.scale, 1), forward = vec(d.forward, [0, 1, 0]);
@@ -120,11 +114,11 @@ const initializers = {
     };
   },
   mapsequencebetweencontrolpoints(d, sys) {
-    const count = Math.max(2, num(d.count, 10));
+    const count = Math.max(2, num(d.count, 10)), from = num(d.controlpointstart, 0), to = num(d.controlpointend, 1);
     let n = 0;
     return (p) => {
-      const a = sys.point(num(d.controlpointstart, 0)), b = sys.point(num(d.controlpointend, 1)), t = (n++ % count) / (count - 1);
-      p.pos = [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)];
+      const a = sys.point(from), b = sys.point(to), t = (n++ % count) / (count - 1);
+      for (let i = 0; i < 3; i++) p.pos[i] = lerp(a[i], b[i], t);
       p.along = t;
     };
   },
@@ -196,8 +190,11 @@ const operators = {
   turbulence(d) {
     const scale = num(d.scale, 0.005), s0 = num(d.speedmin, 100), s1 = num(d.speedmax, 200), ts = num(d.timescale, 1), mask = vec(d.mask, [1, 1, 0]), fade = fader(d);
     return (p, dt, sys) => {
-      const n = flow(p.pos[0] * scale, p.pos[1] * scale, p.pos[2] * scale, sys.time * ts), s = rnd(s0, s1) * dt * fade(p.t);
-      p.vel[0] += n[0] * s * mask[0]; p.vel[1] += n[1] * s * mask[1]; p.vel[2] += n[2] * s * mask[2];
+      const x = p.pos[0] * scale, y = p.pos[1] * scale, z = p.pos[2] * scale, t = sys.time * ts;
+      const s = rnd(s0, s1) * dt * fade(p.t);
+      if (mask[0]) p.vel[0] += flowX(y, z, t) * s * mask[0];
+      if (mask[1]) p.vel[1] += (Math.sin(z * 1.1 + t * 0.9) + Math.sin(x * 1.7 - t) + Math.cos(z * 1.9 + t * 1.1)) * s * mask[1];
+      if (mask[2]) p.vel[2] += (Math.sin(x * 0.9 - t * 1.2) + Math.sin(y * 1.5 + t * 0.8) + Math.cos(x * 2.3 + t)) * s * mask[2];
     };
   },
   vortex(d, sys) {
@@ -239,10 +236,14 @@ const operators = {
   collisionbounds(d, sys) {
     const bounce = num(d.bouncefactor, 0.5);
     return (p) => {
-      const s = sys.layer.scene, w = sys.layer.world();
-      const lo = [-w.origin[0] / w.scale[0], -w.origin[1] / w.scale[1]], hi = [(s.width - w.origin[0]) / w.scale[0], (s.height - w.origin[1]) / w.scale[1]];
+      if (!sys.bounds) {
+        const s = sys.layer.scene, w = sys.world ||= sys.layer.world();
+        const x0 = -w.origin[0] / w.scale[0], x1 = (s.width - w.origin[0]) / w.scale[0];
+        const y0 = -w.origin[1] / w.scale[1], y1 = (s.height - w.origin[1]) / w.scale[1];
+        sys.bounds = [Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)];
+      }
       for (let i = 0; i < 2; i++) {
-        const a = Math.min(lo[i], hi[i]), b = Math.max(lo[i], hi[i]);
+        const a = sys.bounds[i], b = sys.bounds[i + 2];
         if (p.pos[i] < a) { p.pos[i] = a; p.vel[i] = Math.abs(p.vel[i]) * bounce; } else if (p.pos[i] > b) { p.pos[i] = b; p.vel[i] = -Math.abs(p.vel[i]) * bounce; }
       }
     };
@@ -275,16 +276,18 @@ const operators = {
     const shape = (p) => {
       const x = input(p) * scale;
       if (fn === "sine") return (Math.sin(x) + 1) / 2;
-      if (fn === "simplexnoise") return clamp01((flow(x + p.frame * 40, x * 0.7, p.frame * 40, 0)[0] + 3) / 6);
+      if (fn === "simplexnoise") return clamp01((flowX(x * 0.7, p.frame * 40, 0) + 3) / 6);
       return clamp01(x);
     };
     const mix = (old, n, k) => lerp(old, operation === "remap" ? n : old * n, k);
     return (p) => {
-      const t = shape(p), k = fade(p.t), v = [lerp(lo[0], hi[0], t), lerp(lo[1], hi[1], t), lerp(lo[2], hi[2], t)];
-      if (d.output === "opacity" || d.output === "alpha") p.alpha = mix(p.alpha, v[0], k);
-      else if (d.output === "size") p.size = mix(p.size, v[0], k);
-      else if (d.output === "color") p.color = p.color.map((o, i) => mix(o, v[i], k));
-      else if (d.output === "velocity") p.vel = p.vel.map((o, i) => mix(o, v[i], k));
+      const t = shape(p), k = fade(p.t);
+      if (d.output === "opacity" || d.output === "alpha") p.alpha = mix(p.alpha, lerp(lo[0], hi[0], t), k);
+      else if (d.output === "size") p.size = mix(p.size, lerp(lo[0], hi[0], t), k);
+      else if (d.output === "color" || d.output === "velocity") {
+        const v = d.output === "color" ? p.color : p.vel;
+        for (let i = 0; i < 3; i++) v[i] = mix(v[i], lerp(lo[i], hi[i], t), k);
+      }
     };
   },
   // Holds particles on the shell they started on around a control point.
@@ -310,14 +313,18 @@ const operators = {
   boids(d, sys) {
     const range = num(d.neighborthreshold, 150), co = num(d.cohesionfactor, 5), al = num(d.alignmentfactor, 5), se = num(d.separationfactor, 5);
     return (p, dt) => {
-      const list = sys.current;
+      const list = sys.current, x = p.pos[0], y = p.pos[1];
       let n = 0, cx = 0, cy = 0, vx = 0, vy = 0, sx = 0, sy = 0;
       // Plenty for the look of a flock, and it keeps this from going quadratic on big systems.
       const step = Math.max(1, Math.floor(list.length / 64));
       for (let i = 0; i < list.length; i += step) {
         const o = list[i];
         if (o === p) continue;
-        const dx = o.pos[0] - p.pos[0], dy = o.pos[1] - p.pos[1], r = Math.hypot(dx, dy);
+        const dx = o.pos[0] - x;
+        if (dx < -range || dx > range) continue;
+        const dy = o.pos[1] - y;
+        if (dy < -range || dy > range) continue;
+        const r = Math.hypot(dx, dy);
         if (r > range || !r) continue;
         n++; cx += dx; cy += dy; vx += o.vel[0]; vy += o.vel[1]; sx -= dx / r; sy -= dy / r;
       }
@@ -342,14 +349,20 @@ const operators = {
 operators.vortex_v2 = operators.vortex;
 
 class Particle {
-  constructor() { this.oscs = null; }
   reset() {
-    this.pos = [0, 0, 0]; this.vel = [0, 0, 0]; this.rot = [0, 0, 0]; this.spin = [0, 0, 0];
+    if (!this.pos) {
+      this.pos = [0, 0, 0]; this.vel = [0, 0, 0]; this.rot = [0, 0, 0]; this.spin = [0, 0, 0];
+      this.color0 = [1, 1, 1]; this.color = [1, 1, 1];
+    } else {
+      for (let i = 0; i < 3; i++) {
+        this.pos[i] = this.vel[i] = this.rot[i] = this.spin[i] = 0;
+        this.color0[i] = this.color[i] = 1;
+      }
+    }
     this.size = this.size0 = 20; this.alpha = this.alpha0 = 1;
-    this.color0 = [1, 1, 1]; this.color = [1, 1, 1];
     this.age = 0; this.lifetime = 1; this.t = 0; this.frame = Math.random();
     this.oscs = null;
-    this.history = null;
+    this.history = null; this.oldest = 0;
     this.since = 0;
     this.shell = undefined;
     this.along = undefined;
@@ -360,8 +373,6 @@ class Particle {
     return o[key] || (o[key] = { f: rnd(f0, f1), ph: rnd(0, ph) });
   }
 }
-
-const FLOATS = 17; // per vertex: position 3, uv+rotation+size 4, color 4, rotation 2, velocity+life 4
 
 // One running set of particles. A top-level system has a single instance; a child system has one
 // per parent particle that triggered it, placed at that particle.
@@ -384,6 +395,8 @@ class System {
     this.over = over || {};
     this.time = 0;
     this.instances = [];
+    this.nextInstance = 0;
+    this.revision = 0;
     this.maxInstances = instances;
     this.pool = [];
     this.children = [];
@@ -393,14 +406,19 @@ class System {
     this.trailSegments = ropeTrail ? Math.max(2, Math.min(64, num(ropeTrail.segments, 16))) : 0;
     this.trailStep = ropeTrail ? num(ropeTrail.length, 1) / this.trailSegments : 0;
     this.trailFade = !!ropeTrail?.fadealpha;
-    this.max = Math.min(60000, this.maxEach * instances * (this.trailSegments || 1));
+    this.max = Math.min(60000, Math.floor(this.maxEach * instances * (this.trailSegments || 1)));
     this.rateK = num(o.rate, 1);
     this.lifeK = num(o.lifetime, 1);
     this.sizeK = num(o.size, 1);
     this.speedK = num(o.speed, 1);
     this.alphaK = num(o.alpha, 1);
     this.tint = o.colorn !== undefined ? vec(o.colorn, [1, 1, 1]) : o.color !== undefined ? vec(o.color, [1, 1, 1]) : null;
-    this.controls = (def.controlpoint || []).map((c) => ({ id: c.id ?? 0, offset: vec(c.offset), follow: !!((c.flags ?? 0) & 1) }));
+    this.controls = new Map();
+    this.zero = [0, 0, 0];
+    for (const c of def.controlpoint || []) {
+      const id = c.id ?? 0;
+      if (!this.controls.has(id)) this.controls.set(id, { offset: vec(c.offset), follow: !!((c.flags ?? 0) & 1) });
+    }
     this.emitters = (def.emitter || []).map((e) => ({ d: e, rate: num(e.rate, 5), make: this.emitterShape(e), delay: num(e.delay, 0), duration: num(e.duration, 0) }));
     const build = (table, list, kind) => (list || []).flatMap((d) => {
       const f = table[d.name];
@@ -419,8 +437,11 @@ class System {
     const sign = vec(e.sign);
     const signed = (v, i) => (sign[i] > 0 ? Math.abs(v) : sign[i] < 0 ? -Math.abs(v) : v);
     const launch = (p) => {
-      const l = Math.hypot(...p.pos) || 1, sp = spd1 ? rnd(spd0, spd1) : 0;
-      for (let i = 0; i < 3; i++) { p.vel[i] += (p.pos[i] / l) * sp; p.pos[i] += origin[i]; }
+      if (spd1) {
+        const l = Math.hypot(p.pos[0], p.pos[1], p.pos[2]) || 1, sp = rnd(spd0, spd1);
+        for (let i = 0; i < 3; i++) p.vel[i] += (p.pos[i] / l) * sp;
+      }
+      for (let i = 0; i < 3; i++) p.pos[i] += origin[i];
     };
     if (e.name === "boxrandom") {
       const lo = vec(e.distancemin), hi = vec(e.distancemax, [100, 100, 0]);
@@ -447,22 +468,30 @@ class System {
 
   // Control points: 0 is the system itself, and a flagged one follows the cursor.
   point(id) {
-    const c = this.controls.find((x) => x.id === id);
+    const c = this.controls.get(id);
+    if (!c?.follow) return c ? c.offset : this.zero;
+    if (this.cursor) return this.cursor;
     const s = this.layer.scene;
-    if (c?.follow) {
-      const w = this.layer.world();
-      return [s.pointer[0] * s.width - w.origin[0], (1 - s.pointer[1]) * s.height - w.origin[1], 0];
-    }
-    return c ? c.offset : [0, 0, 0];
+    const w = this.world ||= this.layer.world();
+    // pointVelocity keeps the previous sample, so give it a fresh vector each step.
+    return this.cursor = [s.pointer[0] * s.width - w.origin[0], (1 - s.pointer[1]) * s.height - w.origin[1], 0];
   }
 
   newInstance(parent) {
-    let inst = this.instances.find((i) => i.dead && !i.live.length);
-    if (inst) inst.reuse();
-    else if (this.instances.length < this.maxInstances) this.instances.push(inst = new Instance(this));
-    else return null;
+    // A parent emits all its events before this system steps. No earlier slot can
+    // become free during that burst, even when thousands of events hit the cap.
+    let inst;
+    while (this.nextInstance < this.instances.length) {
+      const candidate = this.instances[this.nextInstance++];
+      if (candidate.dead && !candidate.live.length) { inst = candidate; inst.reuse(); break; }
+    }
+    if (!inst) {
+      if (this.instances.length >= this.maxInstances) return null;
+      this.instances.push(inst = new Instance(this));
+      this.nextInstance++;
+    }
     inst.parent = parent;
-    if (parent) inst.at = parent.pos.slice();
+    if (parent) for (let i = 0; i < 3; i++) inst.at[i] = parent.pos[i];
     return inst;
   }
 
@@ -492,8 +521,8 @@ class System {
       em.age += dt;
       if (em.age < em.delay) continue;
       if (em.duration && em.age - em.delay > em.duration) continue;
-      const burst = num(em.d.instantaneous, 0);
-      if (burst && !em.spent) {
+      const burst = em.spent ? 0 : num(em.d.instantaneous, 0);
+      if (burst) {
         em.spent = true;
         // spawn() stops adding at maxEach, but a huge count would still loop that many times.
         const n = Math.min(burst, this.maxEach - inst.live.length);
@@ -502,14 +531,21 @@ class System {
       em.acc += em.rate * this.rateK * dt;
       const n = Math.min(Math.floor(em.acc), this.maxEach);
       em.acc -= n;
-      for (let i = 0; i < n; i++) this.spawn(inst, em);
+      // Discard overflow as before, without calling spawn for every rejected particle.
+      const admitted = Math.min(n, this.maxEach - inst.live.length);
+      for (let i = 0; i < admitted; i++) this.spawn(inst, em);
     }
   }
 
-  step(dt) {
+  step(dt, world) {
     this.time += dt;
+    // The layer and pointer don't move during one simulation step. Warm-up steps
+    // have no render transform, so compute it lazily if an operator needs it.
+    this.world = world;
+    this.cursor = this.bounds = null;
     if (!this.instances.length && this.type === "static") this.newInstance(null);
     for (const inst of this.instances) {
+      if (inst.dead && !inst.live.length) continue;
       const bound = inst.parent;
       if (bound) {
         if (bound.age >= bound.lifetime) {
@@ -521,6 +557,7 @@ class System {
           inst.at[0] = bound.pos[0] + bound.inst.at[0]; inst.at[1] = bound.pos[1] + bound.inst.at[1]; inst.at[2] = bound.pos[2] + bound.inst.at[2];
         }
       }
+      const before = inst.live.length;
       if (!inst.dead) this.emit(inst, dt);
       if (this.type === "eventdeath") inst.dead = true;
       const live = inst.live;
@@ -539,119 +576,162 @@ class System {
           this.pool.push(p);
           continue;
         }
-        p.size = p.size0; p.alpha = p.alpha0;
-        p.color[0] = p.color0[0]; p.color[1] = p.color0[1]; p.color[2] = p.color0[2];
-        for (const op of this.ops) op(p, dt, this);
+        if (this.ops.length) {
+          p.size = p.size0; p.alpha = p.alpha0;
+          p.color[0] = p.color0[0]; p.color[1] = p.color0[1]; p.color[2] = p.color0[2];
+          for (const op of this.ops) op(p, dt, this);
+        }
         if (this.trailSegments) {
           const h = p.history || (p.history = [p.pos.slice()]);
           p.since = (p.since || 0) + dt;
           if (p.since >= this.trailStep) {
             p.since = 0;
-            h.push(p.pos.slice());
-            if (h.length > this.trailSegments) h.shift();
-          } else h[h.length - 1] = p.pos.slice();
+            if (h.length + 1 <= this.trailSegments) h.push([0, 0, 0]);
+            else if (++p.oldest === h.length) p.oldest = 0;
+          }
+          // The newest sample follows the particle between ticks. Once full, the
+          // ring reuses the oldest vector instead of shifting the whole trail.
+          const tip = h[p.oldest ? p.oldest - 1 : h.length - 1];
+          tip[0] = p.pos[0]; tip[1] = p.pos[1]; tip[2] = p.pos[2];
         }
-        live[n++] = p;
+        if (n !== i) live[n] = p;
+        n++;
       }
+      // An emission and a death in the same step can leave the count unchanged.
+      if (before !== live.length || n !== live.length) this.revision++;
       live.length = n;
     }
-    for (const c of this.children) c.system.step(dt);
+    this.nextInstance = 0;
+    for (const c of this.children) c.system.step(dt, this.world);
   }
 
   get count() { let n = 0; for (const i of this.instances) n += i.live.length; return n; }
 }
 
 class Sprites {
-  constructor(scene, sys) {
+  constructor(scene, sys, attribs) {
     this.scene = scene;
     this.sys = sys;
-    const gl = scene.gl;
-    this.data = new Float32Array(sys.max * 4 * FLOATS);
+    const gl = scene.gl, A = WE.ATTRIB;
+    // Only omit attributes the linked shader doesn't read. Keep the full layout
+    // for custom attributes whose slots the linker may have assigned itself.
+    const known = attribs?.a_Position && Object.keys(attribs).every((k) => Object.hasOwn(A, k));
+    this.rotation = !known || !!attribs.a_TexCoordC2;
+    this.motion = !known || !!attribs.a_TexCoordVec4C1;
+    const stride = this.stride = 11 + (this.rotation ? 2 : 0) + (this.motion ? 4 : 0);
+    // With no operators or moving parent, only lifetime can vary between spawns.
+    this.reusable = sys.type === "static" && !sys.ops.length && (!this.motion || sys.randomFrame);
+    this.data = new Float32Array(sys.max * 4 * stride);
+    this.uvEnd = 0;
     this.vao = gl.createVertexArray();
     gl.bindVertexArray(this.vao);
     this.buf = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, this.buf);
     gl.bufferData(gl.ARRAY_BUFFER, this.data.byteLength, gl.DYNAMIC_DRAW);
-    const s = FLOATS * 4, A = WE.ATTRIB;
+    const s = stride * 4;
     const attr = (slot, size, off) => { gl.enableVertexAttribArray(slot); gl.vertexAttribPointer(slot, size, gl.FLOAT, false, s, off * 4); };
-    attr(0, 3, 0); attr(A.a_TexCoordVec4, 4, 3); attr(A.a_Color, 4, 7); attr(A.a_TexCoordC2, 2, 11); attr(A.a_TexCoordVec4C1, 4, 13);
-    const idx = new Uint32Array(sys.max * 6);
+    attr(0, 3, 0); attr(A.a_TexCoordVec4, 4, 3); attr(A.a_Color, 4, 7);
+    if (this.rotation) attr(A.a_TexCoordC2, 2, 11);
+    if (this.motion) attr(A.a_TexCoordVec4C1, 4, stride - 4);
+    // WebGL2 reserves index 65535 for primitive restart.
+    const small = sys.max * 4 < 65536;
+    const idx = small ? new Uint16Array(sys.max * 6) : new Uint32Array(sys.max * 6);
+    this.indexType = small ? gl.UNSIGNED_SHORT : gl.UNSIGNED_INT;
     for (let i = 0; i < sys.max; i++) {
-      const v = i * 4;
-      idx.set([v, v + 1, v + 2, v + 2, v + 1, v + 3], i * 6);
+      const v = i * 4, j = i * 6;
+      idx[j] = v; idx[j + 1] = idx[j + 4] = v + 1; idx[j + 2] = idx[j + 3] = v + 2; idx[j + 5] = v + 3;
     }
-    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gl.createBuffer());
+    this.indices = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, this.indices);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW);
     gl.bindVertexArray(null);
   }
   draw(scene) {
-    const gl = scene.gl, d = this.data, sys = this.sys, f = FLOATS;
+    const gl = scene.gl, sys = this.sys, d = this.data, f = this.stride;
+    if (this.reusable && this.revision === sys.revision) return this.flush(gl, 0, this.count);
+    const rotation = this.rotation, motion = this.motion;
     let o = 0, total = 0;
     for (const inst of sys.instances) for (let i = 0; i < inst.live.length && total < sys.max; i++, total++) {
       const p = inst.live[i], at = inst.at;
-      const life = sys.randomFrame ? p.frame : (p.t * sys.seq) % 1;
+      const x = p.pos[0] + at[0], y = p.pos[1] + at[1], z = p.pos[2] + at[2];
+      const angle = p.rot[2], size = p.size, red = p.color[0], green = p.color[1], blue = p.color[2], alpha = p.alpha;
+      const life = motion ? (sys.randomFrame ? p.frame : (p.t * sys.seq) % 1) : 0;
       for (let c = 0; c < 4; c++) {
-        d[o] = p.pos[0] + at[0]; d[o + 1] = p.pos[1] + at[1]; d[o + 2] = p.pos[2] + at[2];
-        d[o + 3] = c & 1; d[o + 4] = c >> 1; d[o + 5] = p.rot[2]; d[o + 6] = p.size;
-        d[o + 7] = p.color[0]; d[o + 8] = p.color[1]; d[o + 9] = p.color[2]; d[o + 10] = p.alpha;
-        d[o + 11] = p.rot[0]; d[o + 12] = p.rot[1];
-        d[o + 13] = p.vel[0]; d[o + 14] = p.vel[1]; d[o + 15] = p.vel[2]; d[o + 16] = life;
+        d[o] = x; d[o + 1] = y; d[o + 2] = z;
+        d[o + 5] = angle; d[o + 6] = size;
+        d[o + 7] = red; d[o + 8] = green; d[o + 9] = blue; d[o + 10] = alpha;
+        if (rotation) { d[o + 11] = p.rot[0]; d[o + 12] = p.rot[1]; }
         o += f;
+        if (motion) { d[o - 4] = p.vel[0]; d[o - 3] = p.vel[1]; d[o - 2] = p.vel[2]; d[o - 1] = life; }
       }
     }
+    this.revision = sys.revision;
+    this.count = total;
     this.flush(gl, o, total);
+  }
+  link(o, p, alpha, at, a, b) {
+    const d = this.data, f = this.stride;
+    const x = (a[0] + b[0]) / 2 + at[0], y = (a[1] + b[1]) / 2 + at[1], z = (a[2] + b[2]) / 2 + at[2];
+    const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2];
+    // Rope meshes never write rotation or life, so those slots stay zero.
+    for (let c = 0; c < 4; c++) {
+      d[o] = x; d[o + 1] = y; d[o + 2] = z;
+      d[o + 6] = p.size;
+      d[o + 7] = p.color[0]; d[o + 8] = p.color[1]; d[o + 9] = p.color[2]; d[o + 10] = alpha;
+      o += f;
+      if (this.motion) { d[o - 4] = dx; d[o - 3] = dy; d[o - 2] = dz; }
+    }
+    return o;
   }
   // A rope is a chain through the particles in spawn order. Each link is a sprite stretched between
   // two neighbours, which the trail path of the stock shader does given the gap as its velocity.
   drawRope(scene) {
-    const gl = scene.gl, d = this.data, sys = this.sys, f = FLOATS;
+    const gl = scene.gl, sys = this.sys;
     let o = 0, total = 0;
     for (const inst of sys.instances) {
       const list = inst.live, at = inst.at;
       for (let i = 0; i + 1 < list.length && total < sys.max; i++, total++) {
         const a = list[i], b = list[i + 1];
-        const dx = b.pos[0] - a.pos[0], dy = b.pos[1] - a.pos[1], dz = b.pos[2] - a.pos[2];
-        for (let c = 0; c < 4; c++) {
-          d[o] = (a.pos[0] + b.pos[0]) / 2 + at[0]; d[o + 1] = (a.pos[1] + b.pos[1]) / 2 + at[1]; d[o + 2] = (a.pos[2] + b.pos[2]) / 2 + at[2];
-          d[o + 3] = c & 1; d[o + 4] = c >> 1; d[o + 5] = 0; d[o + 6] = a.size;
-          d[o + 7] = a.color[0]; d[o + 8] = a.color[1]; d[o + 9] = a.color[2]; d[o + 10] = a.alpha;
-          d[o + 11] = 0; d[o + 12] = 0;
-          d[o + 13] = dx; d[o + 14] = dy; d[o + 15] = dz; d[o + 16] = 0;
-          o += f;
-        }
+        o = this.link(o, a, a.alpha, at, a.pos, b.pos);
       }
     }
     this.flush(gl, o, total);
   }
   // A ropetrail is the path each particle has travelled, drawn the same way as a rope.
   drawTrail(scene) {
-    const gl = scene.gl, d = this.data, sys = this.sys, f = FLOATS;
+    const gl = scene.gl, sys = this.sys;
     let o = 0, total = 0;
     for (const inst of sys.instances) {
       const at = inst.at;
       for (const p of inst.live) {
+        if (total >= sys.max) break;
         const t = p.history;
         if (!t) continue;
+        let j = p.oldest;
         for (let i = 0; i + 1 < t.length && total < sys.max; i++, total++) {
-          const a = t[i], b = t[i + 1], fade = sys.trailFade ? (i + 1) / t.length : 1;
-          for (let c = 0; c < 4; c++) {
-            d[o] = (a[0] + b[0]) / 2 + at[0]; d[o + 1] = (a[1] + b[1]) / 2 + at[1]; d[o + 2] = (a[2] + b[2]) / 2 + at[2];
-            d[o + 3] = c & 1; d[o + 4] = c >> 1; d[o + 5] = 0; d[o + 6] = p.size;
-            d[o + 7] = p.color[0]; d[o + 8] = p.color[1]; d[o + 9] = p.color[2]; d[o + 10] = p.alpha * fade;
-            d[o + 11] = 0; d[o + 12] = 0;
-            d[o + 13] = b[0] - a[0]; d[o + 14] = b[1] - a[1]; d[o + 15] = b[2] - a[2]; d[o + 16] = 0;
-            o += f;
-          }
+          const a = t[j];
+          if (++j === t.length) j = 0;
+          const b = t[j], fade = sys.trailFade ? (i + 1) / t.length : 1;
+          o = this.link(o, p, p.alpha * fade, at, a, b);
         }
       }
     }
     this.flush(gl, o, total);
   }
   flush(gl, floats, count) {
+    if (!count) return;
     gl.bindVertexArray(this.vao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.buf);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.data, 0, floats);
-    gl.drawElements(gl.TRIANGLES, count * 6, gl.UNSIGNED_INT, 0);
+    if (floats) {
+      // UVs are fixed. Initialize each quad once when it is first drawn.
+      const d = this.data, f = this.stride;
+      for (let i = this.uvEnd; i < floats; i += 4 * f) {
+        d[i + f + 3] = d[i + 2 * f + 4] = d[i + 3 * f + 3] = d[i + 3 * f + 4] = 1;
+      }
+      if (floats > this.uvEnd) this.uvEnd = floats;
+      gl.bindBuffer(gl.ARRAY_BUFFER, this.buf);
+      gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.data, 0, floats);
+    }
+    gl.drawElements(gl.TRIANGLES, count * 6, this.indexType, 0);
     gl.bindVertexArray(this.scene.quadVao);
   }
 }
@@ -662,6 +742,7 @@ WE.ParticleLayer = class extends WE.LayerBase {
     for (const part of this.parts || []) {
       gl.deleteVertexArray(part.mesh.vao);
       gl.deleteBuffer(part.mesh.buf);
+      gl.deleteBuffer(part.mesh.indices);
     }
     this.parts = [];
   }
@@ -699,7 +780,7 @@ WE.ParticleLayer = class extends WE.LayerBase {
     const p = await s.makePass(this, { ...pass, shader }, { combos }, null, null, tex);
     const r = def.renderer?.[0] || {};
     this.parts.push({
-      sys, pass: p, tex, mesh: new Sprites(s, sys), rope, ropeTrail,
+      sys, pass: p, tex, mesh: new Sprites(s, sys, p.program.attribs), rope, ropeTrail,
       // A rope link's "velocity" is the gap to its neighbour, so it stretches exactly that far.
       vars: rope ? [1 / Math.max(1, tex.height / tex.width), 1e9, 0, 0] : [num(r.length, 0.05), num(r.maxlength, 10), num(r.minlength, 0), 0],
       frame: tex.frames?.length ? [tex.frames[0].w / tex.texWidth, tex.frames[0].h / tex.texHeight, tex.frames.length, tex.height / tex.width] : [1, 1, 1, tex.height / tex.width],
@@ -722,8 +803,8 @@ WE.ParticleLayer = class extends WE.LayerBase {
   render() {
     if (!this.shown()) return;
     const s = this.scene, gl = s.gl, M = WE.M;
-    this.root.step(Math.min(0.1, s.dt));
     const w = this.world();
+    this.root.step(Math.min(0.1, s.dt), w);
     let m = M.translate(w.origin[0] - s.width / 2, s.height / 2 - w.origin[1], w.origin[2] || 0);
     if (w.angle) m = M.mul(m, M.rotateZ(-w.angle));
     if (this.perspective) m = M.mul(m, M.mul(M.rotateY(this.angles[1] || 0), M.rotateX(-(this.angles[0] || 0))));
