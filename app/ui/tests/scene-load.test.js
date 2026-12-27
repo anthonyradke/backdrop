@@ -3,7 +3,8 @@
 // in the load path fails here rather than on every scene wallpaper.
 const test = require("node:test");
 const assert = require("node:assert");
-const { loadScene, frag } = require("./scene-fixture.js");
+const { loadScene, frag, fakeGl } = require("./scene-fixture.js");
+const { load, SCENE } = require("./load.js");
 
 test("a scene with a shader pass loads", async () => {
   const { scene, warnings } = await loadScene({ plain: frag("") });
@@ -17,6 +18,41 @@ test("a scene with a shader pass loads", async () => {
 test("a shader that reads the audio spectrum asks for audio", async () => {
   const { scene } = await loadScene({ bars: frag("uniform float g_AudioSpectrum16Left[16];") });
   assert.strictEqual(scene.wantsAudio, true);
+});
+
+test("cancelling an asset fetch stops the load before trying other roots or starting layers", async () => {
+  const reply = Promise.withResolvers(), requests = [], controller = new AbortController();
+  const { WE } = load(SCENE, { fetch(url, { signal }) {
+    requests.push(url);
+    assert.strictEqual(signal, controller.signal);
+    return reply.promise;
+  } });
+  const gl = fakeGl();
+  gl.getExtension = () => null;
+  const scene = new WE.Scene({ getContext: () => gl }, {
+    base: "project/", stock: "stock/", screen: [64, 32], signal: controller.signal,
+  });
+  const loading = scene.load();
+  controller.abort();
+  scene.destroy();
+  reply.resolve({ ok: true, arrayBuffer: () => assert.fail("read cancelled bytes") });
+  await assert.rejects(loading, /scene.json not found/);
+  assert.deepStrictEqual(requests, ["project/project.json"]);
+  assert.strictEqual(scene.videos.length, 0);
+});
+
+test("pointer polling follows live uniforms, parallax and actual particle controls", async () => {
+  for (const kind of ["plain", "cursor", "parallax", "particle", "static particle"]) {
+    const { scene, warnings } = await loadScene({ layer: frag(kind === "cursor" ? "uniform vec2 g_PointerPositionLast;" : "") }, (f, data) => {
+      if (kind === "parallax") data.general.cameraparallax = true;
+      if (kind.endsWith("particle")) {
+        data.objects.push({ id: 7, particle: "spark.json" });
+        f["spark.json"] = { material: "materials/layer.json", controlpoint: [{ id: 7, flags: kind === "particle" ? 1 : 0 }] };
+      }
+    });
+    assert.deepStrictEqual(warnings, []);
+    assert.strictEqual(scene.wantsPointer, !["plain", "static particle"].includes(kind), kind);
+  }
 });
 
 test("a shader that fails to build costs only its own layer", async () => {

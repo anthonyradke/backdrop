@@ -15,9 +15,10 @@ const MAX_CACHED_BYTES = 32 * 1024 * 1024;
 
 // Looks a file up in the scene, then in the effects it uses, then in Wallpaper Engine's own assets.
 class Assets {
-  constructor(base, stock) {
+  constructor(base, stock, signal) {
     this.base = base;
     this.stock = stock;
+    this.signal = signal;
     this.effectRoots = [];
     this.cache = new Map();
   }
@@ -27,14 +28,17 @@ class Assets {
   // (JSON, shaders) stays cached: binary files are decoded once by their caller (the texture cache,
   // the font cache), and keeping their bytes too would double the scene's memory.
   async find(path, keep = true) {
+    if (this.signal?.aborted) return null;
     const hit = this.cache.get(path);
     if (hit) return hit;
     const url = (root) => root + path.split("/").map(encodeURIComponent).join("/");
     for (const root of this.roots()) {
       let r = null;
-      try { r = await fetch(url(root)); } catch {}
+      try { r = await fetch(url(root), { signal: this.signal }); } catch {}
+      if (this.signal?.aborted) return null;
       if (r && r.ok) {
         const buf = await r.arrayBuffer();
+        if (this.signal?.aborted) return null;
         if (keep) this.cache.set(path, buf);
         return buf;
       }
@@ -226,18 +230,23 @@ async function uploadTex(scene, parsed, name) {
     return out;
   }
   for (const mips of parsed.images) {
-    const tex = gl.createTexture();
+    if (scene.destroyed || scene.opts.signal?.aborted) return scene.white;
+    let tex;
     if (parsed.fif >= 0 && !parsed.mp4) {
       // A whole PNG or JPEG file inside the container. Textures load in parallel, so nothing may
       // stay bound across this await.
       const bmp = await createImageBitmap(new Blob([mips[0].data]), { premultiplyAlpha: "none", colorSpaceConversion: "none" });
-      gl.bindTexture(gl.TEXTURE_2D, tex);
-      gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
-      if (!out.images.length) { out.texWidth = bmp.width; out.texHeight = bmp.height; }
-      bmp.close();
+      try {
+        if (scene.destroyed || scene.opts.signal?.aborted) return scene.white;
+        tex = gl.createTexture();
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, bmp);
+        if (!out.images.length) { out.texWidth = bmp.width; out.texHeight = bmp.height; }
+      } finally { bmp.close(); }
       params(1);
     } else {
+      tex = gl.createTexture();
       gl.bindTexture(gl.TEXTURE_2D, tex);
       mips.forEach((m, level) => uploadLevel(scene, parsed.format, level, m));
       params(uploadableMips(mips));
@@ -396,8 +405,9 @@ class Layer {
     }
     return r;
   }
-  shown() {
-    for (let o = this, n = 0; o && n < 32; o = o.parent, n++) if (!o.visible[0]) return false;
+  shown(animated) {
+    for (let o = this, n = 0; o && n < 32; o = o.parent, n++)
+      if (!o.visible[0] && !animated?.has(o.visible)) return false;
     return true;
   }
   render() {}
@@ -572,10 +582,10 @@ class ImageLayer extends Layer {
     return m;
   }
   beforeRender() {}
-  chain() {
+  chain(animated) {
     const chain = [this.base];
     for (const e of this.effects) {
-      if (e.visible[0]) for (const p of e.passes) chain.push(p);
+      if (e.visible[0] || animated?.has(e.visible)) for (const p of e.passes) chain.push(p);
     }
     if (this.skin) chain.push(this.skin);
     if (this.colorBlend) chain.push(this.colorBlend);
@@ -662,7 +672,7 @@ WE.Scene = class {
     this.warn = (m) => { this.warnings.push(m); opts.log?.(m); };
     const warned = new Set();
     this.warnOnce = (m) => { if (!warned.has(m)) { warned.add(m); this.warn(m); } };
-    this.assets = new Assets(opts.base, opts.stock);
+    this.assets = new Assets(opts.base, opts.stock, opts.signal);
     this.layers = [];
     this.lightSpots = new Float32Array(32);
     this.lightColors = new Float32Array(32);
@@ -782,6 +792,7 @@ WE.Scene = class {
 
     const objs = data.objects || [];
     const made = await Promise.all(objs.map((o) => this.makeLayer(o)));
+    if (this.destroyed) return this;
     made.forEach((l, i) => { if (l) { this.layers.push(l); this.byId.set(objs[i].id, l); } });
     for (const l of this.layers) if (l.data.parent != null) l.parent = this.byId.get(l.data.parent) || null;
     this.buildOrder(objs);
@@ -794,16 +805,57 @@ WE.Scene = class {
     });
     this.lights.length = Math.min(8, this.lights.length);
     await this.setupBloom();
+    if (this.destroyed) return this;
     await WE.startScripts?.(this);
-    this.wantsMedia = [...this.textures.keys()].some((n) => n.startsWith("$media")) || (this.scripts || []).some((s) => /\bmedia\w*Changed\b/.test(s.source));
-    // The cache holds promises, and a shader that failed to build stays in it as a rejection.
-    const programs = await Promise.all([...this.programs.values()].map((p) => p.catch(() => null)));
-    this.wantsAudio = programs.some((p) => p && Object.keys(p.uniforms || {}).some((u) => u.startsWith("g_AudioSpectrum")))
-      || (this.scripts || []).some((s) => s.source.includes("registerAudioBuffers"));
     if (!this.layers.some((l) => l.base || l.draws)) throw new Error("nothing in this scene could be drawn");
+    await this.planInputs();
     this.planFrames();
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     return this;
+  }
+
+  async planInputs() {
+    const scripts = this.scripts || [];
+    let programs;
+    // A timeline may enable a particular layer or effect later. Unrelated animation
+    // leaves permanently hidden shaders and their input streams asleep.
+    if (!scripts.length) {
+      const animated = new Set(this.timelines.map((t) => t.out));
+      const passes = [];
+      const textures = new Set();
+      for (const l of this.order) {
+        if (!l.shown(animated)) continue;
+        if (l.base) passes.push(...l.chain(animated));
+        if (l.pass) { passes.push(l.pass); textures.add(l.tex); }
+        for (const part of l.parts || []) {
+          passes.push(part.pass);
+          textures.add(part.tex);
+        }
+      }
+      programs = passes.map((p) => p.program);
+      for (const p of passes) for (const slot of p.slots) textures.add(slot.ref);
+      this.wantsMedia = textures.has(this.cover) || textures.has(this.coverBefore);
+      this.videos = this.videos.filter((texture) => {
+        if (textures.has(texture)) return true;
+        releaseVideo(texture.video);
+        return false;
+      });
+    } else {
+      // Failed shader promises stay in the cache so we only try compiling them once.
+      const built = await Promise.allSettled(this.programs.values());
+      programs = built.filter((p) => p.status === "fulfilled").map((p) => p.value);
+      this.wantsMedia = [...this.textures.keys()].some((n) => n.startsWith("$media"))
+        || scripts.some((s) => /\bmedia\w*Changed\b/.test(s.source));
+    }
+    this.wantsAudio = scripts.some((s) => s.source.includes("registerAudioBuffers"))
+      || programs.some((p) => Object.keys(p.uniforms).some((u) => u.startsWith("g_AudioSpectrum")));
+    this.wantsPointer = this.parallaxOn || scripts.length > 0
+      || programs.some((p) => "g_PointerPosition" in p.uniforms || "g_PointerPositionLast" in p.uniforms);
+    for (const layer of this.layers) {
+      for (const part of layer.parts || []) {
+        for (const control of part.sys.controls.values()) if (control.follow) this.wantsPointer = true;
+      }
+    }
   }
 
   planFrames() {
@@ -824,7 +876,8 @@ WE.Scene = class {
         }
         continue;
       }
-      const chain = l.fixedChain = l.chain();
+      if (!this.timelines.length && !l.shown()) continue;
+      const chain = l.fixedChain ??= l.chain();
       if (chain.some((p) => p.changes)) this.still = false;
       if (chain.length < 2) continue;
       const offscreen = chain.slice(0, -1);
@@ -959,6 +1012,7 @@ WE.Scene = class {
       if (name.startsWith("$")) return this.black;
       const path = name.endsWith(".tex") ? name : `materials/${name}.tex`;
       const bytes = await this.assets.bytes(path);
+      if (this.destroyed || this.opts.signal?.aborted) return this.white;
       if (!bytes) { this.warn(`texture ${name} not found`); return this.white; }
       try {
         return await uploadTex(this, WE.parseTex(bytes), name);
@@ -1442,7 +1496,8 @@ ${fs}`]]) {
     if (now.playing !== was?.playing) send("mediaPlaybackChanged", { state: now.playing ? 1 : 2 });
     if (!now.cover) return;
     try {
-      const bmp = await createImageBitmap(await (await fetch(now.cover)).blob());
+      const bmp = await createImageBitmap(await (await fetch(now.cover, { signal: this.opts.signal })).blob());
+      if (this.destroyed || this.media !== now || this.opts.signal?.aborted) { bmp.close(); return; }
       const gl = this.gl;
       [this.cover.tex, this.coverBefore.tex] = [this.coverBefore.tex, this.cover.tex];
       gl.bindTexture(gl.TEXTURE_2D, this.cover.tex);
@@ -1477,10 +1532,17 @@ ${fs}`]]) {
     this.destroyed = true;
     this.running = false;
     cancelAnimationFrame(this.raf);
-    for (const v of this.videos) { v.video.pause(); URL.revokeObjectURL(v.video.src); v.video.removeAttribute("src"); v.video.load(); }
+    for (const v of this.videos) releaseVideo(v.video);
     for (const s of this.sounds) s.stop?.();
     WE.stopScripts?.(this);
     for (const face of this.fontFaces?.values() ?? []) face.then((f) => f && document.fonts.delete(f));
     this.gl?.getExtension("WEBGL_lose_context")?.loseContext();
   }
 };
+
+function releaseVideo(video) {
+  video.pause();
+  URL.revokeObjectURL(video.src);
+  video.removeAttribute("src");
+  video.load();
+}

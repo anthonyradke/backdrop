@@ -102,6 +102,62 @@ test("changing uniforms, parallax, media and framebuffer reads keep the clock ru
   }
 });
 
+test("a disabled property effect doesn't keep input streams or a frame clock alive", async () => {
+  for (const enabled of [false, true]) {
+    const { scene, warnings } = await loadScene({ wall: plain }, (f, data) => {
+      const layer = data.objects[0];
+      effects(f, layer, frag("uniform vec2 g_PointerPosition;\nuniform float g_AudioSpectrum16Left[16];\nuniform sampler2D g_Texture1;"));
+      layer.effects[0].visible = { value: enabled };
+      f["effects/wall/material.json"].passes[0].textures = [null, "$mediaThumbnail"];
+    });
+    assert.deepEqual(warnings, []);
+    assert.equal(scene.wantsAudio, enabled);
+    assert.equal(scene.wantsMedia, enabled);
+    assert.equal(scene.wantsPointer, enabled);
+    assert.equal(scene.still, !enabled);
+  }
+});
+
+test("unrelated animation leaves disabled inputs off and animated visibility keeps them available", async () => {
+  for (const visibleLater of [false, true]) {
+    const { scene, warnings } = await loadScene({ wall: plain, clock: plain }, (f, data) => {
+      const [wall, clock] = data.objects;
+      const animation = { c0: [{ frame: 0, value: 0 }, { frame: 1, value: 1 }] };
+      clock.alpha = { value: 1, animation };
+      effects(f, wall, frag("uniform vec2 g_PointerPosition;\nuniform float g_AudioSpectrum16Left[16];\nuniform sampler2D g_Texture1;"));
+      wall.effects[0].visible = { value: false, animation: visibleLater ? animation : undefined };
+      f["effects/wall/material.json"].passes[0].textures = [null, "$mediaThumbnail"];
+    });
+    assert.deepEqual(warnings, []);
+    assert.equal(scene.wantsAudio, visibleLater);
+    assert.equal(scene.wantsMedia, visibleLater);
+    assert.equal(scene.wantsPointer, visibleLater);
+    assert.equal(scene.still, false);
+  }
+});
+
+test("an aborted embedded bitmap stops later decodes and never reaches the GPU", async () => {
+  const started = Promise.withResolvers(), decoded = Promise.withResolvers();
+  let decodes = 0, closed = 0, uploads = 0;
+  const { scene } = await loadScene({ wall: plain }, (_f, _data, WE) => {
+    WE.parseTex = () => ({ fif: 1, images: Array.from({ length: 32 }, () => [{ data: new Uint8Array(4) }]) });
+  }, { Blob, createImageBitmap() { decodes++; started.resolve(); return decoded.promise; } });
+  const controller = new AbortController();
+  scene.opts.signal = controller.signal;
+  scene.assets.bytes = async () => new Uint8Array(1);
+  scene.gl.getExtension = () => null;
+  scene.gl.texImage2D = () => { uploads++; };
+  const pending = scene.texture("multi-image");
+  await started.promise;
+  controller.abort();
+  scene.destroy();
+  decoded.resolve({ width: 1, height: 1, close() { closed++; } });
+  assert.equal(await pending, scene.white);
+  assert.equal(decodes, 1);
+  assert.equal(uploads, 0);
+  assert.equal(closed, 1);
+});
+
 test("a live final pass reuses its static input and still sees time, parallax and the correct texture", async () => {
   const { scene, warnings } = await loadScene({ wall: plain }, (f, data) => {
     effects(f, data.objects[0], sample, sample, pulse);

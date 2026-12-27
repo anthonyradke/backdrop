@@ -65,11 +65,26 @@ test("a stale play refusal cannot restart or mute a resumed or replaced player",
   v.emit("error");
   assert.equal(v.src, "http://loopback/video/wallpaper");
   assert.equal(v.plays, 4);
+  assert.equal(v.muted, false);
   h.show(params("image"));
   v.emit("error");
   assert.equal(v.src, undefined);
   assert.equal(v.releases, 1);
   assert.equal(h.requests("player_log").length, 1);
+});
+
+test("the next resume restores sound after a muted autoplay retry", async () => {
+  const h = player({ play: (v) => v.plays === 1 ? Promise.reject({ name: "NotAllowedError" }) : undefined });
+  const p = params("video", { muted: false });
+  h.show(p);
+  await flush();
+  const [v] = h.nodes;
+  assert.equal(v.muted, true);
+  h.show({ ...p, paused: true });
+  h.show(p);
+  await flush();
+  assert.equal(v.plays, 3);
+  assert.equal(v.muted, false);
 });
 
 test("a slow switch holds one paused picture and immediately releases superseded loads", async () => {
@@ -97,32 +112,20 @@ test("a slow switch holds one paused picture and immediately releases superseded
 });
 
 test("plain scenes don't poll the cursor and input-dependent scenes keep the 50 ms cadence", async () => {
-  const h = player({ loadScene(s) {
-    s.programs.set("plain", Promise.resolve({ uniforms: { g_Time: 1 } }));
-    const failed = Promise.reject(new Error("unused shader"));
-    failed.catch(() => {});
-    s.programs.set("broken", failed);
-  } });
+  const h = player();
   h.show(params("scene"));
   await flush();
   h.time.frame();
   await h.time.advance(60000);
   assert.equal(h.time.counts.timers, 3);
   assert.equal(h.requests("cursor_position").length, 0);
-  for (const setup of [
-    (s) => { s.parallaxOn = true; },
-    (s) => { s.scripts = [{}]; },
-    (s) => { s.layers.push({ parts: [{ sys: { controls: new Map([[7, { follow: true }]]) } }] }); },
-    (s) => { s.programs.set("cursor", Promise.resolve({ uniforms: { g_PointerPositionLast: 0 } })); },
-  ]) {
-    const active = player({ loadScene: setup, invoke: (name) => name === "cursor_position" ? [960, -50, true] : null });
-    active.show(params("scene"));
-    await flush();
-    await active.time.advance(1000);
-    const { pointers } = active.nodes[0].scene;
-    assert.equal(pointers.length, 20);
-    assert.deepEqual(pointers[0], [0.5, 0, true]);
-  }
+  const active = player({ loadScene(s) { s.wantsPointer = true; }, invoke: (name) => name === "cursor_position" ? [960, -50, true] : null });
+  active.show(params("scene"));
+  await flush();
+  await active.time.advance(1000);
+  const { pointers } = active.nodes[0].scene;
+  assert.equal(pointers.length, 20);
+  assert.deepEqual(pointers[0], [0.5, 0, true]);
 });
 
 test("a frame limit change keeps the scene and starts a fresh cost sample", async () => {
@@ -157,7 +160,7 @@ test("still scenes have no recurring work and aren't counted as dropped frames",
 test("IPC cannot pile up or deliver a pre-pause reply after resume", async () => {
   const hooks = new Map(["cursor_position", "audio_spectrum", "now_playing"].map((key) => [key, Promise.withResolvers()]));
   const h = player({
-    loadScene(s) { s.parallaxOn = s.wantsAudio = s.wantsMedia = true; },
+    loadScene(s) { s.wantsPointer = s.wantsAudio = s.wantsMedia = true; },
     invoke: (name) => hooks.get(name)?.promise,
   });
   const p = params("scene");
@@ -184,6 +187,7 @@ test("a scene finishing after a switch is cleaned up without starting", async ()
   h.show(params("scene"));
   const [canvas] = h.nodes;
   h.show(params("video"));
+  assert.ok(canvas.scene.opts.signal.aborted);
   assert.ok(canvas.scene.destroyed);
   loading.resolve();
   await flush();

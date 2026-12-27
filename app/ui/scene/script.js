@@ -375,6 +375,7 @@ async function startScripts(scene) {
     const t = await stock.text(`scripts/jsmodules/${m}.js`);
     if (t) modules[m] = t;
   }
+  if (scene.destroyed || stock.signal?.aborted) return;
   const url = URL.createObjectURL(new Blob([`(${scriptRuntime})();`], { type: "text/javascript" }));
   const worker = new Worker(url);
   URL.revokeObjectURL(url);

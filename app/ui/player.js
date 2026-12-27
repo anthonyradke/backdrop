@@ -29,6 +29,7 @@ function swap(p) {
     else if (el.tagName === "VIDEO") el.pause();
     else if (el.tagName === "IFRAME") post(el, { paused: true, muted: true, volume: 0, speed: 1 });
   }
+  const requests = new AbortController();
   let next;
   if (p.kind === "video") {
     next = document.createElement("video");
@@ -46,6 +47,7 @@ function swap(p) {
         // Some WebViews can't stream video from a custom protocol; the loopback server always works.
         report(`media:// couldn't play ${p.src} (${why}); switching to loopback`);
         next.dataset.base = p.fallback;
+        next.muted = cur.muted;
         next.src = url(p.src, p.fallback);
         playVideo(next, cur);
         return;
@@ -60,6 +62,7 @@ function swap(p) {
     const canvas = next;
     const scene = canvas.scene = new WE.Scene(canvas, {
       base: url(p.src), stock: `${BASE}we-assets/`, screen: [p.rect[2], p.rect[3]], properties: p.properties,
+      signal: requests.signal,
       log: (msg) => { if (el === canvas) report(msg); },
     });
     // A GPU reset or driver update takes the WebGL context away. The scene is rebuilt on a new
@@ -93,31 +96,17 @@ function swap(p) {
     next.src = url(p.src);
     next.decode().then(() => { if (el === next) applyFit(cur); reveal(next); }, () => reveal(next));
   }
-  next.requests = new AbortController();
+  next.requests = requests;
   next.className = "layer";
   document.body.appendChild(next);
   el = next;
   if (next.scene) loadScene(next, p);
 }
 
-// Scripts can read the cursor or create new layers. With fixed layers, check the compiled
-// uniforms and particle controls once, after load has settled all shader promises.
-async function needsPointer(scene) {
-  if (scene.parallaxOn || scene.scripts?.length || !scene.programs) return true;
-  for (const layer of scene.layers) {
-    for (const part of layer.parts || []) {
-      for (const control of part.sys.controls.values()) if (control.follow) return true;
-    }
-  }
-  const shaders = await Promise.allSettled(scene.programs.values());
-  return shaders.some(({ value }) => value?.uniforms && ("g_PointerPosition" in value.uniforms || "g_PointerPositionLast" in value.uniforms));
-}
-
 async function loadScene(canvas, p) {
   const scene = canvas.scene;
   try {
     await scene.load();
-    if (el === canvas) canvas.wantsPointer = await needsPointer(scene);
     // A load already in progress may have finished creating resources after disposal.
     if (el !== canvas) return scene.destroy();
     if (canvas.rebuild) return;
@@ -303,7 +292,8 @@ function show(p, rebuild = false) {
   }
   if ((changed || old.fit !== p.fit) && (!el.scene || el.scene.running)) applyFit(p);
   if (el.tagName === "VIDEO") {
-    if (changed || old.muted !== p.muted) el.muted = p.muted;
+    // A muted autoplay retry may have changed the element without changing the settings.
+    if (el.muted !== p.muted) el.muted = p.muted;
     if (el.volume !== p.volume) el.volume = p.volume;
     if (changed || old.speed !== p.speed) el.defaultPlaybackRate = el.playbackRate = p.speed || 1;
     if (changed || old.paused !== p.paused || (!p.paused && el.paused && !el.pendingPlay)) playVideo(el, p);
@@ -438,7 +428,7 @@ const media = poll("now_playing", 2000, (node, now) => {
 function updateActivity() {
   const playing = !cur.paused && !el.rebuild && (el.scene?.running || el.tagName === "VIDEO" || el.tagName === "IFRAME");
   const target = el.scene || el;
-  pointer(playing && el.wantsPointer && cur.rect ? el : null);
+  pointer(playing && el.scene?.wantsPointer && cur.rect ? el : null);
   spectrum(playing && target.wantsAudio ? el : null);
   media(playing && target.wantsMedia ? el : null);
   // A still scene intentionally draws once. Measuring that as low FPS would mark it heavy.

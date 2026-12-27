@@ -129,8 +129,8 @@ WE.SoundLayer = class extends WE.LayerBase {
     if (!this.silent) await this.load(this.files[0]);
   }
   async load(file) {
-    const bytes = await this.scene.assets.find(file, false);
-    if (!bytes) return;
+    const bytes = await this.scene.assets.find(file, false).catch(() => null);
+    if (!bytes || this.scene.destroyed || this.scene.assets.signal?.aborted) return;
     URL.revokeObjectURL(this.audio.src);
     this.audio.src = URL.createObjectURL(new Blob([bytes]));
     this.apply();

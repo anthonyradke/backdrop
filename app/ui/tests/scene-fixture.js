@@ -78,4 +78,4 @@ async function loadScene(shaders, configure, extra = {}) {
   return { scene, warnings };
 }
 
-module.exports = { loadScene, frag, VERT };
+module.exports = { loadScene, files, frag, VERT, fakeGl };

@@ -98,6 +98,43 @@ test("paused HTML holds animation callbacks, preserves cancellation and resumes 
   assert.equal(messages.at(-1).stats.fps, 60);
 });
 
+test("a listener installed while paused can restart its own loop exactly once", () => {
+  const { ctx, time, send } = webPage();
+  let draws = 0, once = 0;
+  function render() { draws++; ctx.requestAnimationFrame(render); }
+  send({ paused: true });
+  ctx.wallpaperPropertyListener = { setPaused(value) { if (!value) ctx.requestAnimationFrame(render); } };
+  ctx.requestAnimationFrame(render);
+  ctx.requestAnimationFrame(() => once++);
+  send({ paused: false });
+  for (let i = 0; i < 61; i++) time.frame();
+  assert.equal(draws, 61);
+  assert.equal(once, 1);
+  assert.equal(time.frames.size, 2);
+});
+
+test("a paused listener can drain a loop that creates new bound callbacks", () => {
+  for (const before of [false, true]) {
+    const { ctx, time, send } = webPage();
+    let paused = false, draws = 0;
+    const request = () => ctx.requestAnimationFrame(render.bind(null));
+    function render() {
+      if (paused) return;
+      draws++;
+      request();
+    }
+    send({ paused: true });
+    if (before) request();
+    ctx.wallpaperPropertyListener = { setPaused(value) { paused = value; if (!paused) request(); } };
+    if (!before) request();
+    for (let i = 0; i < 5; i++) time.frame();
+    assert.equal(time.frames.size, 0);
+    send({ paused: false });
+    for (let i = 0; i < 60; i++) time.frame();
+    assert.equal(draws, 60);
+  }
+});
+
 test("a page that ends and restarts its own loop never picks up a second loop", () => {
   const { ctx, time, send } = webPage();
   let paused = false, draws = 0;
@@ -170,6 +207,22 @@ test("HTML pause applies to detached media, autoplay and new play requests witho
   assert.equal(removed.plays, 1);
   send({ muted: true });
   assert.ok(audio.suspended && detached.muted);
+});
+
+test("a paused page bounds detached play requests while preserving active audio", async () => {
+  const { Media, send } = webPage();
+  const active = new Media(false);
+  await active.play();
+  send({ paused: true });
+  const sounds = Array.from({ length: 3600 }, () => new Media(false));
+  const promises = Promise.allSettled(sounds.map((sound) => sound.play()));
+  send({ paused: false });
+  const results = await promises;
+  const resumed = sounds.filter((s) => s.plays > 0).length;
+  assert.equal(active.plays, 2);
+  assert.ok(resumed > 0 && resumed < 32);
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, resumed);
+  assert.equal(results.at(-1).reason.name, "AbortError");
 });
 
 test("late album art and audio samples cannot overwrite newer or paused page state", () => {

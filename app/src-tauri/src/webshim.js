@@ -23,16 +23,25 @@
   // but don't build up hours of extra callbacks to run on the first frame back.
   const MAX_PAUSED_FRAMES = 256;
   let serial = 0;
+  let resuming, drainPausedFrame = false;
   window.requestAnimationFrame = (callback) => {
     if (typeof callback !== "function") return request(callback);
+    // A page initialized while paused may have queued the same loop it now restarts
+    // from setPaused(false). Reuse that pending frame only during the resume handler.
+    const heldId = resuming?.get(callback);
+    if (heldId && pending.has(heldId)) {
+      resuming.delete(callback);
+      return heldId;
+    }
     const id = ++serial;
     if (state.paused && pending.size >= MAX_PAUSED_FRAMES) return id;
-    const job = { run(time) {
+    const job = { callback, run(time) {
       if (!pending.delete(id)) return;
+      if (state.paused) drainPausedFrame = false;
       callback.call(window, time);
     } };
     pending.set(id, job);
-    if (!state.paused) job.handle = request(job.run);
+    if (!state.paused || drainPausedFrame) job.handle = request(job.run);
     return id;
   };
   window.cancelAnimationFrame = (id) => {
@@ -44,9 +53,9 @@
   function pauseFrames(paused) {
     // A page with its own pause listener may rely on its last tick to end its loop,
     // then start a fresh one on resume. Let that tick run once.
-    if (paused && typeof listener?.setPaused === "function") return;
+    drainPausedFrame = paused && typeof listener?.setPaused === "function";
     for (const job of pending.values()) {
-      if (paused) { cancel(job.handle); job.handle = null; }
+      if (paused && !drainPausedFrame) { cancel(job.handle); job.handle = null; }
       else if (job.handle == null) job.handle = request(job.run);
     }
   }
@@ -54,6 +63,9 @@
   // A page can also play a detached new Audio(). Keep track only while it's playing,
   // and resume only media that was active or explicitly asked to start during a pause.
   const playing = new Set(), held = new Map();
+  // A timer can create a new detached Audio object on every tick. Previously
+  // playing elements keep their places even if there are more than this limit.
+  const MAX_PAUSED_MEDIA = 32;
   const play = HTMLMediaElement.prototype.play;
   const pause = HTMLMediaElement.prototype.pause;
   function applySound(m) {
@@ -61,8 +73,8 @@
     if (!state.muted) m.volume = state.volume;
   }
   function forget() { if (this.paused || this.ended || this.error) playing.delete(this); }
-  function hold(m) {
-    if (!held.has(m)) held.set(m, { connected: m.isConnected });
+  function hold(m, active = false) {
+    if (!held.has(m) && (active || held.size < MAX_PAUSED_MEDIA)) held.set(m, { connected: m.isConnected });
     if (!m.paused) pause.call(m);
     playing.delete(m);
     return held.get(m);
@@ -71,6 +83,7 @@
     applySound(this);
     if (state.paused) {
       const wait = hold(this);
+      if (!wait) return Promise.reject(new DOMException("Too many paused media requests", "AbortError"));
       return wait.promise ??= new Promise((resolve, reject) => { wait.resolve = resolve; wait.reject = reject; });
     }
     const result = play.call(this);
@@ -110,7 +123,7 @@
     if (state.paused !== was.paused || state.muted !== was.muted || state.volume !== was.volume) {
       for (const m of new Set([...document.querySelectorAll("audio, video"), ...playing])) {
         applySound(m);
-        if (state.paused && !m.paused) hold(m);
+        if (state.paused && !m.paused) hold(m, !was.paused);
       }
     }
     if ((state.muted || state.paused) !== (was.muted || was.paused)) {
@@ -130,7 +143,12 @@
         }
         held.clear();
       }
+      if (!state.paused && typeof listener?.setPaused === "function") {
+        resuming = new Map();
+        for (const [id, job] of pending) resuming.set(job.callback, id);
+      }
       call("setPaused", state.paused);
+      resuming = null;
     }
   }
 
@@ -148,7 +166,12 @@
       listener = v;
       if (props) call("applyUserProperties", props);
       call("applyGeneralProperties", { fps: 30 });
-      if (state.paused) call("setPaused", true);
+      if (state.paused) {
+        // A loop started during a pause may use a new bound callback on every
+        // request. Give it the same final paused tick as a loop already running.
+        pauseFrames(true);
+        call("setPaused", true);
+      }
     },
   });
   function onProps(next) {
