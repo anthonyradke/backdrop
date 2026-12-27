@@ -5,7 +5,7 @@
 
 use crate::common::Item;
 use crate::config::{Order, Rotation, Slot};
-use crate::engine::{read_displays, SPAN_KEY};
+use crate::engine::{read_displays, Display, SPAN_KEY};
 use crate::{common, log, Core};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
@@ -20,34 +20,45 @@ pub enum Why {
     Manual,
 }
 
-/// Checks every 20 seconds whether the rotation interval has passed or a scheduled time has come.
-pub fn spawn(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        let mut last = std::time::SystemTime::now();
-        let mut scheduled = Schedule::default();
-        loop {
-            let core = app.state::<Core>();
-            scheduled.check(&core);
-            tokio::time::sleep(Duration::from_secs(20)).await;
-            // Just back from sleep: when a wake picks a wallpaper anyway, the timer leaves it to
-            // that, or the two would change it twice in a row.
-            let now = std::time::SystemTime::now();
-            let slept = now.duration_since(last).is_ok_and(|d| d > Duration::from_secs(60));
-            last = now;
-            if slept && core.config.lock().unwrap().rotation.on_wake {
-                *core.rotated_at.lock().unwrap() = Instant::now();
-                continue;
-            }
-            let minutes = core.config.lock().unwrap().rotation.minutes;
-            let due = minutes > 0
-                && core.rotated_at.lock().unwrap().elapsed() >= Duration::from_secs(minutes as u64 * 60);
-            if due {
-                if let Err(e) = advance(&app, Why::Timer).await {
-                    log(format!("rotation: {e}"));
-                }
+/// Choose the wallpaper before the engine opens any players. Startup, wake and
+/// the interval can coincide with a scheduled occurrence, which takes precedence.
+#[derive(Default)]
+pub struct Automatic {
+    checked: Option<Instant>,
+    schedule: Schedule,
+}
+
+impl Automatic {
+    pub fn tick(&mut self, core: &Core, displays: &[Display], woke: bool) {
+        if !woke && self.checked.is_some_and(|last| last.elapsed() < Duration::from_secs(20)) {
+            return;
+        }
+        let first = self.checked.replace(Instant::now()).is_none();
+        let scheduled = self.schedule.check(core, displays);
+        let elapsed = core.rotated_at.lock().unwrap().elapsed();
+        let why = automatic_reason(&core.config.lock().unwrap().rotation, elapsed, scheduled, first, woke);
+        if let Some(why) = why {
+            if let Err(e) = advance_on(core, why, || keys_for(displays)) {
+                log(format!("rotation ({why:?}): {e}"));
             }
         }
-    });
+    }
+}
+
+fn automatic_reason(r: &Rotation, elapsed: Duration, scheduled: bool, first: bool, woke: bool) -> Option<Why> {
+    if scheduled {
+        None
+    } else if first {
+        r.on_start.then_some(Why::Start)
+    } else if woke && r.on_wake {
+        Some(Why::Wake)
+    } else {
+        (r.minutes > 0 && elapsed >= Duration::from_secs(u64::from(r.minutes) * 60)).then_some(Why::Timer)
+    }
+}
+
+fn keys_for(displays: &[Display]) -> Vec<String> {
+    displays.iter().map(|d| d.key.clone()).collect()
 }
 
 fn display_keys(core: &Core) -> Vec<String> {
@@ -69,7 +80,7 @@ const MINUTES_PER_DAY: i64 = 24 * 60;
 
 /// Each slot last occurred today or yesterday. Keep just the latest per target, with the last
 /// entry winning ties. Midnight by itself does not change yesterday's occurrence.
-fn active_slots(schedule: &[Slot], now: i64) -> BTreeMap<Option<String>, Occurrence> {
+fn active_slots<'a>(schedule: impl IntoIterator<Item = &'a Slot>, now: i64) -> BTreeMap<Option<String>, Occurrence> {
     let mut latest = BTreeMap::new();
     for slot in schedule {
         let minute = now - (now - i64::from(slot.at)).rem_euclid(MINUTES_PER_DAY);
@@ -89,9 +100,24 @@ struct Schedule {
     // None tracks the span. Keep both modes current so manually switching modes doesn't replay
     // old slots. A display's own slot takes precedence over the all-displays slot.
     seen: BTreeMap<Option<String>, Occurrence>,
+    previous: Option<(i64, i64)>,
+    repeated_until: Option<i64>,
 }
 
 impl Schedule {
+    // A clock correction moves UTC as well. Only suppress old slots when the local
+    // offset actually changed by a daylight-saving interval while UTC advanced.
+    fn observe_clock(&mut self, local: i64, utc: i64) {
+        if let Some((last, prev_utc)) = self.previous.replace((local, utc)) {
+            if local < last {
+                let shift = (utc - prev_utc) + (last - local);
+                self.repeated_until = (utc >= prev_utc && matches!(shift, 30 | 60 | 120)).then_some(last);
+            } else if self.repeated_until.is_some_and(|end| local >= end) {
+                self.repeated_until = None;
+            }
+        }
+    }
+
     fn due(
         &mut self,
         active: &BTreeMap<Option<String>, Occurrence>,
@@ -100,7 +126,8 @@ impl Schedule {
         spanned: bool,
     ) -> Vec<(Option<String>, String)> {
         let mut changes = Vec::new();
-        self.seen.retain(|k, _| k.as_ref().is_none_or(|key| keys.contains(key)));
+        // Keep a disconnected display's occurrence so a temporary disconnect doesn't
+        // overwrite a manual choice. A missed slot still has a new minute when it returns.
         for key in keys.into_iter().map(Some).chain([None]) {
             let Some(slot) = active.get(&key).or_else(|| active.get(&None)) else {
                 self.seen.remove(&key);
@@ -109,7 +136,7 @@ impl Schedule {
             if let Some(last) = self.seen.get(&key) {
                 // When the clock falls back, don't replay the previous slot or fire twice
                 // when the same local time comes around again.
-                let repeated = last.minute > now && last.minute.div_euclid(MINUTES_PER_DAY) == now.div_euclid(MINUTES_PER_DAY);
+                let repeated = last.minute > now && self.repeated_until.is_some_and(|end| last.minute <= end);
                 if last == slot || repeated {
                     continue;
                 }
@@ -122,23 +149,19 @@ impl Schedule {
         changes
     }
 
-    fn check(&mut self, core: &Core) {
-        let (mut active, now, spanned) = {
-            let c = core.config.lock().unwrap();
-            if c.schedule.is_empty() {
-                self.seen.clear();
-                return;
-            }
-            let now = crate::platform::local_minutes();
-            (active_slots(&c.schedule, now), now, c.span.is_some())
-        };
-        {
-            let lib = core.library.lock().unwrap();
-            active.retain(|_, slot| lib.items.contains_key(&slot.item));
+    fn check(&mut self, core: &Core, displays: &[Display]) -> bool {
+        let c = core.config.lock().unwrap().clone();
+        if c.schedule.is_empty() {
+            *self = Self::default();
+            return false;
         }
-        let mut changes = self.due(&active, now, display_keys(core), spanned);
+        let now = crate::platform::local_minutes();
+        self.observe_clock(now, common::now().div_euclid(60));
+        let active = playable_slots(&c.schedule, &core.library.lock().unwrap().items, now, cfg!(windows));
+        let mut changes = self.due(&active, now, keys_for(displays), c.span.is_some());
+        drop(c);
         if changes.is_empty() {
-            return;
+            return false;
         }
         // Even a slot that's already showing starts a new interval. Avoid saving the config and
         // refreshing the whole library view when no assignment actually changes.
@@ -154,7 +177,7 @@ impl Schedule {
             });
         }
         if changes.is_empty() {
-            return;
+            return true;
         }
         let count = changes.len();
         core.update_config(|c| {
@@ -169,6 +192,7 @@ impl Schedule {
             }
         });
         log(format!("schedule: {count} target(s) applied"));
+        true
     }
 }
 
@@ -185,23 +209,25 @@ pub fn trigger(app: &AppHandle, why: Why) {
 /// Puts the next wallpaper up. The timer and "Next" follow the chosen order; startup and wake
 /// always pick at random.
 pub async fn advance(app: &AppHandle, why: Why) -> Result<(), String> {
-    let core = app.state::<Core>();
+    let app = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let core = app.state::<Core>();
+        advance_on(&core, why, || display_keys(&core))
+    }).await.map_err(|e| e.to_string())?
+}
+
+fn advance_on(core: &Core, why: Why, display_keys: impl FnOnce() -> Vec<String>) -> Result<(), String> {
     *core.rotated_at.lock().unwrap() = Instant::now();
-    let (rotation, current, spanned) = {
-        let c = core.config.lock().unwrap();
-        let mut rotation = c.rotation.clone();
-        if let Some(id) = &c.span {
-            rotation.per_display = false;
-            (rotation, BTreeMap::from([(SPAN_KEY.to_string(), id.clone())]), true)
-        } else {
-            (rotation, c.assignments.clone(), false)
-        }
-    };
-    let keys = if spanned { vec![SPAN_KEY.to_string()] } else { display_keys(&core) };
+    let cfg = core.config.lock().unwrap().clone();
+    let span = cfg.span.as_ref().map(|id| BTreeMap::from([(SPAN_KEY.to_string(), id.clone())]));
+    let spanned = span.is_some();
+    let current = span.as_ref().unwrap_or(&cfg.assignments);
+    let keys = if spanned { vec![SPAN_KEY.to_string()] } else { display_keys() };
     let picks = {
         let lib = core.library.lock().unwrap();
-        plan(&rotation, &lib.items, &current, &keys, why, cfg!(windows), rand_below)
+        plan(&cfg.rotation, &lib.items, current, &keys, why, cfg!(windows), rand_below)
     };
+    drop(cfg);
     // A display can have a usable list even if nothing in the shared list is playable.
     if picks.is_empty() {
         return Err("nothing to rotate through".into());
@@ -221,6 +247,11 @@ fn playable(item: &Item, windows: bool) -> bool {
     !windows || !item.codec.as_deref().is_some_and(common::windows_cant_play)
 }
 
+fn playable_slots(slots: &[Slot], items: &HashMap<String, Item>, now: i64, windows: bool) -> BTreeMap<Option<String>, Occurrence> {
+    let available = slots.iter().filter(|s| items.get(&s.item).is_some_and(|item| playable(item, windows)));
+    active_slots(available, now)
+}
+
 /// Skip missing or unplayable items without changing the user's saved order or membership.
 fn explicit<'a>(items: &HashMap<String, Item>, ids: &'a [String], windows: bool) -> Vec<&'a str> {
     ids.iter().filter(|id| items.get(*id).is_some_and(|item| playable(item, windows))).map(String::as_str).collect()
@@ -235,7 +266,8 @@ fn candidates<'a>(items: &'a HashMap<String, Item>, pool: &'a [String], windows:
         return available.map(|i| i.id.as_str()).collect();
     }
     let mut items: Vec<_> = available.collect();
-    items.sort_by(|a, b| a.added.cmp(&b.added).then(a.name.cmp(&b.name)));
+    items.sort_unstable_by(|a, b| a.added.cmp(&b.added)
+        .then_with(|| a.name.cmp(&b.name)).then_with(|| a.id.cmp(&b.id)));
     items.into_iter().map(|i| i.id.as_str()).collect()
 }
 
@@ -283,7 +315,7 @@ fn plan(
     };
 
     let shared = std::cell::LazyCell::new(|| candidates(items, &rotation.pool, windows, shuffle));
-    if !rotation.per_display {
+    if !rotation.per_display || matches!(keys, [only] if only == SPAN_KEY) {
         let cur = keys.iter().find_map(|k| current.get(k));
         return match next(&shared, cur, &HashSet::new()) {
             Some(id) => keys.iter().map(|k| (k.clone(), id.clone())).collect(),
@@ -313,6 +345,43 @@ mod tests {
             (id.clone(), Item { id: id.clone(), added: i as i64, ..Default::default() })
         }).collect();
         (Rotation { order: Order::Sequential, pool, ..Default::default() }, items)
+    }
+
+    #[test]
+    fn a_schedule_beats_other_automatic_picks_on_the_same_tick() {
+        let (mut r, _) = rotation(3);
+        r.on_start = true;
+        r.on_wake = true;
+        r.minutes = 1;
+        let elapsed = Duration::from_secs(90);
+        for (first, woke, expected) in [(true, false, Why::Start), (false, true, Why::Wake), (false, false, Why::Timer)] {
+            assert_eq!(automatic_reason(&r, elapsed, true, first, woke), None);
+            assert_eq!(automatic_reason(&r, elapsed, false, first, woke), Some(expected));
+        }
+        r.on_start = false;
+        r.on_wake = false;
+        assert_eq!(automatic_reason(&r, Duration::ZERO, false, true, false), None);
+        assert_eq!(automatic_reason(&r, Duration::ZERO, false, false, true), None);
+        assert_eq!(automatic_reason(&r, elapsed, false, false, true), Some(Why::Timer));
+    }
+
+    #[test]
+    fn spanning_uses_the_shared_order_even_with_separate_display_pools() {
+        let (mut r, items) = rotation(3);
+        r.per_display = true;
+        r.display_pools.insert(SPAN_KEY.into(), vec![r.pool[2].clone()]);
+        let current = BTreeMap::from([(SPAN_KEY.into(), r.pool[0].clone())]);
+        let picks = plan(&r, &items, &current, &[SPAN_KEY.into()], Why::Manual, false, |_| 0);
+        assert_eq!(picks, vec![(SPAN_KEY.to_string(), r.pool[1].clone())]);
+    }
+
+    #[test]
+    fn sequential_order_breaks_date_and_name_ties_by_id() {
+        let (r, mut items) = rotation(4);
+        for item in items.values_mut() {
+            item.added = 42;
+        }
+        assert_eq!(candidates(&items, &[], false, false), r.pool);
     }
 
     #[test]
@@ -484,6 +553,26 @@ mod tests {
         assert_eq!(state.due(&active, 120, vec!["b".into(), "a".into()], false), vec![pick("b", "own")]);
         assert!(state.due(&active, 120, vec!["a".into(), "b".into()], false).is_empty());
         assert!(state.due(&active, 120, vec!["b".into()], false).is_empty());
+        assert!(state.due(&active, 120, vec!["a".into(), "b".into()], false).is_empty());
+    }
+
+    #[test]
+    fn unplayable_slots_leave_the_previous_playable_choice_active() {
+        let (r, mut items) = rotation(2);
+        items.get_mut(&r.pool[1]).unwrap().codec = Some("hevc".into());
+        let slots = [slot(0, &r.pool[0], None), slot(60, &r.pool[1], None), slot(90, "missing", None)];
+        assert_eq!(playable_slots(&slots, &items, 100, true)[&None].item, r.pool[0]);
+        assert_eq!(playable_slots(&slots, &items, 100, false)[&None].item, r.pool[1]);
+    }
+
+    #[test]
+    fn setting_the_clock_back_applies_the_new_local_slot() {
+        let mut state = Schedule::default();
+        let slots = [slot(540, "morning", Some("a")), slot(1020, "evening", Some("a"))];
+        state.observe_clock(1035, 1035);
+        assert_eq!(check(&mut state, &slots, 1035, false), vec![pick("a", "evening")]);
+        state.observe_clock(855, 855);
+        assert_eq!(check(&mut state, &slots, 855, false), vec![pick("a", "morning")]);
     }
 
     #[test]
@@ -511,8 +600,11 @@ mod tests {
     fn repeated_hour_does_not_replay_slots_and_skipped_hour_catches_up() {
         let mut state = Schedule::default();
         let slots = [slot(0, "night", Some("a")), slot(90, "one", Some("a")), slot(150, "two", Some("a"))];
+        state.observe_clock(119, 119);
         assert_eq!(check(&mut state, &slots, 119, false), vec![pick("a", "one")]);
+        state.observe_clock(60, 120);
         assert!(check(&mut state, &slots, 60, false).is_empty());
+        state.observe_clock(90, 150);
         assert!(check(&mut state, &slots, 90, false).is_empty());
         assert_eq!(check(&mut state, &slots, 180, false), vec![pick("a", "two")]);
     }

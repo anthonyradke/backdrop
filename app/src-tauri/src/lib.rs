@@ -423,13 +423,7 @@ pub fn run() {
             build_tray(&handle)?;
             let tx = engine::spawn(handle.clone());
             *app.state::<Core>().engine.lock().unwrap() = Some(tx);
-            rotation::spawn(handle.clone());
             workshop::spawn(handle.clone());
-            // A schedule says what should be showing now, so it takes over from a random pick.
-            let start = { let c = app.state::<Core>().config.lock().unwrap().clone(); c.rotation.on_start && c.schedule.is_empty() };
-            if start {
-                rotation::trigger(&handle, rotation::Why::Start);
-            }
 
             if !std::env::args().any(|a| a == "--hidden") {
                 show_main(&handle);

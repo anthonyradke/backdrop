@@ -103,6 +103,7 @@ struct Engine {
     last_tick: std::time::SystemTime,
     /// A wake not acted on yet (the displays can still be missing on the first ticks after one).
     woke: bool,
+    rotation: crate::rotation::Automatic,
     /// Display key -> the native wallpaper that failed to apply, and when; retried after a while.
     native_failed: HashMap<String, ((String, Fit), Instant)>,
     /// Display key -> when creating its window last failed (retried after a pause).
@@ -128,6 +129,7 @@ pub fn spawn(app: AppHandle) -> mpsc::Sender<()> {
                 battery_checked: None,
                 last_tick: std::time::SystemTime::now(),
                 woke: false,
+                rotation: crate::rotation::Automatic::default(),
                 native_failed: HashMap::new(),
                 failed: HashMap::new(),
                 respawns: 0,
@@ -315,17 +317,14 @@ impl Engine {
         }
         let app = self.app.clone();
         let core = app.state::<Core>();
-        let cfg = core.config.lock().unwrap().clone();
-        let items = active_items(&cfg, &displays, &core.library.lock().unwrap().items);
-        let moving = items.values().any(|item| !uses_native(item));
-
         let slept = std::mem::take(&mut self.woke);
         if slept {
             log("woke from sleep");
-            if cfg.rotation.on_wake {
-                crate::rotation::trigger(&self.app, crate::rotation::Why::Wake);
-            }
         }
+        self.rotation.tick(&core, &displays, slept);
+        let cfg = core.config.lock().unwrap().clone();
+        let items = active_items(&cfg, &displays, &core.library.lock().unwrap().items);
+        let moving = items.values().any(|item| !uses_native(item));
 
         if !moving {
             self.battery_checked = None;

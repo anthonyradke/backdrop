@@ -29,7 +29,7 @@ pub use other::*;
 fn calendar_day(year: u16, month: u16, day: u16) -> i64 {
     const BEFORE_MONTH: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
     let y = i64::from(year) - 1;
-    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let leap = year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
     365 * y + y / 4 - y / 100 + y / 400 + BEFORE_MONTH[usize::from(month - 1)]
         + i64::from(month > 2 && leap) + i64::from(day)
 }
