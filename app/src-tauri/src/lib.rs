@@ -227,32 +227,16 @@ impl Core {
         }
     }
 
-    pub fn update_config(&self, f: impl FnOnce(&mut Config)) {
-        {
-            let mut c = self.config.lock().unwrap();
-            f(Arc::make_mut(&mut c));
-            config::save(&self.config_path, &c);
-        }
-        self.poke();
-        self.emit_state();
+    /// A change that also removes library items publishes its state after both edits.
+    fn edit_config(&self, f: impl FnOnce(&mut Config)) {
+        let mut c = self.config.lock().unwrap();
+        f(Arc::make_mut(&mut c));
+        config::save(&self.config_path, &c);
     }
 
-    /// Puts `new` everywhere `old` was (displays, spanning, rotation lists, the schedule), then
-    /// deletes `old` from the library. Used when an item is replaced by a new copy of itself.
-    pub fn replace_item(&self, old: &str, new: &str) {
-        let swap = |v: &mut String| {
-            if v == old {
-                *v = new.to_string();
-            }
-        };
-        self.update_config(|c| {
-            c.assignments.values_mut().for_each(swap);
-            c.span.iter_mut().for_each(swap);
-            c.rotation.pool.iter_mut().for_each(swap);
-            c.rotation.display_pools.values_mut().flatten().for_each(swap);
-            c.schedule.iter_mut().for_each(|s| swap(&mut s.item));
-        });
-        self.library.lock().unwrap().remove(old);
+    pub fn update_config(&self, f: impl FnOnce(&mut Config)) {
+        self.edit_config(f);
+        self.poke();
         self.emit_state();
     }
 

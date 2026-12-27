@@ -6,7 +6,7 @@ use crate::common::{self, Item, Kind};
 use serde::Serialize;
 use serde_json::value::{to_raw_value, RawValue};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ pub struct Library {
     pub root: PathBuf,
     pub items: Items,
     // Until the content id is known. A duplicate deleted during import must stay deleted.
-    removed_during_import: Option<Vec<Item>>,
+    removed_during_import: Option<HashSet<String>>,
 }
 
 /// Share the order and each serialized item separately. A single edit replaces just its row,
@@ -49,6 +49,40 @@ impl Previews {
     }
 }
 
+const PARALLEL_READS_AT: usize = 128;
+
+/// A large initial scan spends most of its time waiting on small independent file
+/// reads. Workers borrow disjoint batches and exit before the index is published.
+fn read_batches<T: Send>(rows: &mut [T], read: impl Fn(&mut T) + Sync) {
+    let workers = if rows.len() < PARALLEL_READS_AT {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, usize::from).min(8).min(rows.len() / 64)
+    };
+    if workers == 1 {
+        rows.iter_mut().for_each(read);
+        return;
+    }
+    let batches = Mutex::new(rows.chunks_mut(16));
+    let run = || loop {
+        let Some(batch) = batches.lock().unwrap().next() else { break };
+        batch.iter_mut().for_each(&read);
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            // The calling thread can finish the scan even if a worker can't start.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, run);
+        }
+        run();
+    });
+}
+
+fn read_item(dir: &Path) -> Option<Item> {
+    let bytes = std::fs::read(dir.join("meta.json")).ok()?;
+    let item: Item = serde_json::from_slice(&bytes).ok()?;
+    (common::valid_id(&item.id) && dir.join(&item.file).is_file()).then_some(item)
+}
+
 type SortKey = (Reverse<i64>, String, String);
 
 fn sort_key(item: &Item) -> SortKey {
@@ -63,7 +97,7 @@ pub struct Items {
     // Each item is either sorted with its serialized row, or waiting to be refreshed after edits.
     rows: BTreeMap<SortKey, (Previews, Arc<RawValue>)>,
     // Item id -> previews and the Workshop id at the previous snapshot.
-    pending: HashMap<String, (Previews, Option<String>)>,
+    pending: HashMap<String, (Option<Previews>, Option<String>)>,
     snapshot: Option<Views>,
 }
 
@@ -76,10 +110,12 @@ impl Deref for Items {
 }
 
 impl Items {
-    fn insert(&mut self, item: Item, previews: Previews) {
+    fn insert(&mut self, item: Item) {
         // Imports only publish new ids. During open even repeated ids are still pending.
         debug_assert!(!self.by_id.contains_key(&item.id) || self.pending.contains_key(&item.id));
-        self.pending.insert(item.id.clone(), (previews, None));
+        // A hidden start may never open the library. Defer both filesystem probes
+        // until the first view, after any Workshop preview has also been written.
+        self.pending.insert(item.id.clone(), (None, None));
         self.by_id.insert(item.id.clone(), item);
     }
 
@@ -87,7 +123,7 @@ impl Items {
         let item = self.by_id.get_mut(id)?;
         // Remove the old sort key before a caller can change the name or timestamp.
         if let Some((previews, _)) = self.rows.remove(&sort_key(item)) {
-            self.pending.insert(item.id.clone(), (previews, item.workshop.clone()));
+            self.pending.insert(item.id.clone(), (Some(previews), item.workshop.clone()));
         }
         Some(item)
     }
@@ -101,15 +137,24 @@ impl Items {
         Some(item)
     }
 
-    fn views(&mut self) -> Views {
+    fn views(&mut self, root: &Path) -> Views {
         if self.pending.is_empty() {
             if let Some(snapshot) = &self.snapshot {
                 return snapshot.clone();
             }
         }
         let mut index = self.snapshot.take().map(|s| s.in_library);
+        if self.pending.len() >= PARALLEL_READS_AT {
+            let mut missing: Vec<_> = self.pending.iter_mut()
+                .filter_map(|(id, (previews, _))| previews.is_none().then_some((id, previews)))
+                .collect();
+            read_batches(&mut missing, |(id, previews)| {
+                **previews = Some(Previews::read(&root.join(id.as_str())));
+            });
+        }
         for (id, (previews, workshop)) in std::mem::take(&mut self.pending) {
             let item = &self.by_id[&id];
+            let previews = previews.unwrap_or_else(|| Previews::read(&root.join(&id)));
             if item.workshop != workshop {
                 index = None;
             }
@@ -133,6 +178,7 @@ impl Library {
         let _ = std::fs::create_dir_all(&root);
         let mut items = Items::default();
         if let Ok(rd) = std::fs::read_dir(&root) {
+            let mut folders = Vec::new();
             for e in rd.flatten() {
                 let dir = e.path();
                 // Staging folders left by an import that was cut short.
@@ -140,12 +186,11 @@ impl Library {
                     let _ = std::fs::remove_dir_all(&dir).or_else(|_| std::fs::remove_file(&dir));
                     continue;
                 }
-                let meta = dir.join("meta.json");
-                if let Ok(Ok(item)) = std::fs::read(&meta).map(|b| serde_json::from_slice::<Item>(&b)) {
-                    if common::valid_id(&item.id) && dir.join(&item.file).is_file() {
-                        items.insert(item, Previews::read(&dir));
-                    }
-                }
+                folders.push((dir, None));
+            }
+            read_batches(&mut folders, |(dir, item)| *item = read_item(dir));
+            for (_, item) in folders {
+                if let Some(item) = item { items.insert(item); }
             }
         }
         Self { root, items, removed_during_import: None }
@@ -165,7 +210,7 @@ impl Library {
     }
 
     pub fn views(&mut self) -> Views {
-        self.items.views()
+        self.items.views(&self.root)
     }
 
     pub fn save_meta(&self, item: &Item) -> io::Result<()> {
@@ -194,12 +239,11 @@ impl Library {
             let _ = write_meta(&dir, item);
         }
         let (previews, _) = self.items.pending.get_mut(id).unwrap();
-        if saved.is_ok() {
-            previews.thumb = true;
-            previews.poster |= poster.is_some();
+        if saved.is_ok() && poster.is_some() {
+            *previews = Some(Previews { thumb: true, poster: true });
         } else {
-            // A successful thumbnail write followed by a failed poster still changes this item.
-            *previews = Previews::read(&dir);
+            // An absent or failed poster write may leave an earlier poster in place.
+            *previews = Some(Previews::read(&dir));
         }
         saved
     }
@@ -210,15 +254,20 @@ impl Library {
         }
         if let Some(item) = self.items.remove(id) {
             if let Some(removed) = &mut self.removed_during_import {
-                removed.push(item);
+                removed.insert(item.id);
             }
             let _ = std::fs::remove_dir_all(self.dir(id));
         }
     }
 
-    fn existing_for_import(&mut self, id: &str) -> Option<Item> {
-        let removed = self.removed_during_import.take().unwrap_or_default();
-        self.items.get(id).cloned().or_else(|| removed.into_iter().find(|i| i.id == id))
+    fn existing_for_import(&mut self, id: &str, legacy: Option<&str>) -> io::Result<Option<Item>> {
+        if self.removed_during_import.take().is_some_and(|removed| {
+            removed.contains(id) || legacy.is_some_and(|old| removed.contains(old))
+        }) {
+            // A stale success would let an update replace a live wallpaper with a deleted one.
+            return Err(io::Error::new(io::ErrorKind::NotFound, "wallpaper removed during import"));
+        }
+        Ok(self.items.get(id).cloned())
     }
 }
 
@@ -245,25 +294,123 @@ fn import_locked(
     link: bool,
     finish: impl FnOnce(&mut Item, &Path),
 ) -> io::Result<Item> {
-    // The import lock excludes other inserts. Look up just the content id once it's known, keeping
-    // only concurrent removals until then. Never hold the library lock while hashing or copying.
-    library.lock().unwrap().removed_during_import = Some(Vec::new());
-    let result = import_inner(root, src, link, |id| library.lock().unwrap().existing_for_import(id));
-    match result {
-        Ok(Imported::Existing(item)) => Ok(item),
-        Ok(Imported::New(mut item)) => {
+    match prepare_import(library, root, src, link)? {
+        Imported::Existing(item) => Ok(item),
+        Imported::New(mut item) => {
             let dir = root.join(&item.id);
             finish(&mut item, &dir);
-            // A Workshop import may have created a thumbnail in finish.
-            let previews = Previews::read(&dir);
-            library.lock().unwrap().items.insert(item.clone(), previews);
+            library.lock().unwrap().items.insert(item.clone());
             Ok(item)
         }
-        Err(e) => {
-            // An invalid source or a failed hash may have returned before the lookup.
-            library.lock().unwrap().removed_during_import = None;
-            Err(e)
+    }
+}
+
+// The import lock excludes other inserts. Keep just the ids removed while hashing the
+// source, then release the library lock for the potentially long extraction or copy.
+fn prepare_import(library: &Mutex<Library>, root: &Path, src: &Path, link: bool) -> io::Result<Imported> {
+    library.lock().unwrap().removed_during_import = Some(HashSet::new());
+    let result = import_inner(root, src, link, |id, legacy| library.lock().unwrap().existing_for_import(id, legacy));
+    if result.is_err() {
+        library.lock().unwrap().removed_during_import = None;
+    }
+    result
+}
+
+/// A Workshop refresh or a video conversion. Publish the replacement, including any
+/// edits made while the copy was in progress, before switching the user's assignments.
+pub fn replace_from(
+    core: &crate::Core,
+    old: &Item,
+    src: &Path,
+    download: Option<&common::DownloadStamp>,
+) -> io::Result<Item> {
+    let _one_at_a_time = core.import_lock.lock().unwrap();
+    let staged = prepare_import(&core.library, &core.root, src, download.is_some())?;
+    let next = core.library.lock().unwrap().publish_replacement(old, staged, download, |new| {
+        core.edit_config(|c| remap(c, &old.id, new));
+    })?;
+    if next.id != old.id {
+        core.poke();
+    }
+    Ok(next)
+}
+
+impl Library {
+    fn publish_replacement(
+        &mut self,
+        old: &Item,
+        staged: Imported,
+        download: Option<&common::DownloadStamp>,
+        replace: impl FnOnce(&str),
+    ) -> io::Result<Item> {
+        let (mut next, fresh) = match staged {
+            Imported::New(item) => (item, true),
+            Imported::Existing(item) => {
+                let current = self.items.get(&item.id).ok_or_else(|| other("replacement removed during import"))?;
+                (current.clone(), false)
+            }
+        };
+        let result = (|| {
+            let source = self.items.get(&old.id).ok_or_else(|| other("wallpaper removed during import"))?;
+            if download.is_some() && source.workshop != old.workshop {
+                return Err(other("original Workshop link changed during import"));
+            }
+            if next.workshop.is_some() && next.workshop != source.workshop {
+                return Err(other("replacement belongs to a different Workshop item"));
+            }
+            if next.id != source.id {
+                next.name.clone_from(&source.name);
+                next.added = source.added;
+                next.workshop.clone_from(&source.workshop);
+                next.source_mtime = source.source_mtime;
+                next.source_files.clone_from(&source.source_files);
+                next.properties.extend(source.properties.clone());
+                for tag in &source.tags {
+                    if !next.tags.contains(tag) {
+                        next.tags.push(tag.clone());
+                    }
+                }
+            }
+            if let Some(stamp) = download {
+                stamp.apply(&mut next);
+            }
+            self.save_meta(&next)
+        })();
+        if let Err(e) = result {
+            if fresh {
+                let _ = std::fs::remove_dir_all(self.dir(&next.id));
+            }
+            return Err(e);
         }
+        if fresh {
+            self.items.insert(next.clone());
+        } else {
+            *self.items.get_mut(&next.id).unwrap() = next.clone();
+        }
+        if next.id != old.id {
+            replace(&next.id);
+            self.remove(&old.id);
+        }
+        Ok(next)
+    }
+}
+
+fn remap(c: &mut crate::config::Config, old: &str, new: &str) {
+    let swap = |id: &mut String| {
+        if id == old {
+            *id = new.to_owned();
+        }
+    };
+    c.assignments.values_mut().for_each(swap);
+    c.span.iter_mut().for_each(swap);
+    c.schedule.iter_mut().for_each(|s| swap(&mut s.item));
+    // An imported copy may already occupy a slot in a rotation list.
+    for pool in std::iter::once(&mut c.rotation.pool).chain(c.rotation.display_pools.values_mut()) {
+        let mut seen = false;
+        pool.retain_mut(|id| {
+            swap(id);
+            id != new || !std::mem::replace(&mut seen, true)
+        });
     }
 }
 
@@ -278,7 +425,7 @@ pub fn import(library: &Mutex<Library>, src: &Path) -> io::Result<Item> {
     import_locked(library, &root, src, false, |_, _| {})
 }
 
-fn import_inner(root: &Path, src: &Path, link: bool, existing: impl FnOnce(&str) -> Option<Item>) -> io::Result<Imported> {
+fn import_inner(root: &Path, src: &Path, link: bool, existing: impl FnOnce(&str, Option<&str>) -> io::Result<Option<Item>>) -> io::Result<Imported> {
     let folder = src.is_dir();
     if folder {
         if let Some(project) = crate::scene::project(src) {
@@ -310,7 +457,7 @@ fn import_inner(root: &Path, src: &Path, link: bool, existing: impl FnOnce(&str)
         };
 
         let id = common::hash_file(source)?;
-        if let Some(item) = existing(&id) {
+        if let Some(item) = existing(&id, None)? {
             return Ok(Imported::Existing(item));
         }
         let file = common::stored_name(kind, &ext);
@@ -365,6 +512,117 @@ mod tests {
     fn state(lib: &mut Library) -> serde_json::Value {
         let Views { items, in_library } = lib.views();
         serde_json::json!({ "items": items, "workshop": { "inLibrary": in_library } })
+    }
+
+    #[test]
+    fn replacing_a_manual_duplicate_keeps_latest_edits_and_all_references() {
+        let tmp = temp("existing-replacement");
+        let root = tmp.join("lib");
+        let library = Mutex::new(Library::open(root.clone()));
+        let src = tmp.join("video.mp4");
+        std::fs::write(&src, b"old").unwrap();
+        let old = import_locked(&library, &root, &src, true, |item, _| {
+            item.workshop = Some("42".into());
+        }).unwrap();
+        let copy = tmp.join("new.mp4");
+        std::fs::write(&copy, b"new").unwrap();
+        let new = import(&library, &copy).unwrap();
+        let staged = prepare_import(&library, &root, &copy, true).unwrap();
+        assert!(matches!(staged, Imported::Existing(_)));
+        let mut lib = library.lock().unwrap();
+        let _before = lib.views();
+        let edited = lib.items.get_mut(&old.id).unwrap();
+        edited.name = "Updated while copying".into();
+        edited.tags.push("rain".into());
+        edited.properties.insert("color".into(), 7.into());
+        lib.items.get_mut(&new.id).unwrap().tags.push("manual".into());
+        let mut cfg = crate::config::Config { span: Some(old.id.clone()), ..Default::default() };
+        cfg.assignments.insert("A".into(), old.id.clone());
+        cfg.rotation.pool = vec![old.id.clone(), new.id.clone()];
+        cfg.rotation.display_pools.insert("A".into(), vec![new.id.clone(), old.id.clone()]);
+        cfg.schedule.push(crate::config::Slot { item: old.id.clone(), at: 120, display: None });
+        let stamp = common::DownloadStamp { mtime: 42, files: Some("folder".into()) };
+        let next = lib.publish_replacement(&old, staged, Some(&stamp), |id| remap(&mut cfg, &old.id, id)).unwrap();
+        assert_eq!(next.id, new.id);
+        assert_eq!(next.name, "Updated while copying");
+        assert_eq!(next.properties["color"], 7);
+        assert_eq!(next.tags, ["manual", "rain"]);
+        assert_eq!(next.workshop.as_deref(), Some("42"));
+        assert_eq!(next.source_files, stamp.files);
+        assert_eq!(cfg.span.as_ref(), Some(&new.id));
+        assert_eq!(cfg.assignments["A"], new.id);
+        assert_eq!(cfg.rotation.pool, std::slice::from_ref(&new.id));
+        assert_eq!(cfg.rotation.display_pools["A"], std::slice::from_ref(&new.id));
+        assert_eq!(cfg.schedule[0].item, new.id);
+        assert_eq!(state(&mut lib)["workshop"]["inLibrary"]["42"], new.id);
+        let reloaded = Library::open(root);
+        assert_eq!(reloaded.items.len(), 1);
+        assert_eq!(reloaded.items[&new.id].name, next.name);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn replacement_respects_deletion_and_other_subscriptions() {
+        let tmp = temp("discard-replacement");
+        let root = tmp.join("lib");
+        let library = Mutex::new(Library::open(root.clone()));
+        let src = tmp.join("source.jpg");
+        let add = |content: &[u8], workshop: &str| {
+            std::fs::write(&src, content).unwrap();
+            import_locked(&library, &root, &src, false, |item, _| item.workshop = Some(workshop.to_owned())).unwrap()
+        };
+        let old = add(b"original", "1");
+        let other = add(b"other", "2");
+        let stamp = common::DownloadStamp { mtime: 1, files: None };
+        {
+            let mut lib = library.lock().unwrap();
+            let duplicate = Imported::Existing(other.clone());
+            assert!(lib.publish_replacement(&old, duplicate, Some(&stamp), |_| panic!("reassigned")).is_err());
+            assert_eq!(lib.items[&other.id].workshop.as_deref(), Some("2"));
+            assert!(lib.items.contains_key(&old.id));
+            lib.remove(&other.id);
+            let removed = Imported::Existing(other);
+            assert!(lib.publish_replacement(&old, removed, Some(&stamp), |_| panic!("reassigned")).is_err());
+            assert!(lib.items.contains_key(&old.id));
+        }
+        std::fs::write(&src, b"replacement").unwrap();
+        let staged = prepare_import(&library, &root, &src, false).unwrap();
+        let dest = root.join(common::hash_file(&src).unwrap());
+        assert!(dest.is_dir());
+        let mut lib = library.lock().unwrap();
+        lib.remove(&old.id);
+        assert!(lib.publish_replacement(&old, staged, Some(&stamp), |_| panic!("reassigned")).is_err());
+        assert!(!dest.exists());
+        assert!(lib.items.is_empty());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn large_scans_handle_incomplete_folders_and_preserve_each_preview_pair() {
+        let root = temp("parallel");
+        for i in 0..(PARALLEL_READS_AT + 15) {
+            let id = format!("{i:016x}");
+            let dir = root.join(&id);
+            std::fs::create_dir(&dir).unwrap();
+            let item = Item { id, file: "media.mp4".into(), added: i as i64, ..Default::default() };
+            std::fs::write(dir.join("meta.json"), serde_json::to_vec(&item).unwrap()).unwrap();
+            if i != 0 { std::fs::write(dir.join(&item.file), []).unwrap(); }
+            if i % 2 == 0 { std::fs::write(dir.join("thumb.jpg"), []).unwrap(); }
+            if i % 3 == 0 { std::fs::write(dir.join("poster.jpg"), []).unwrap(); }
+        }
+        std::fs::create_dir(root.join("incomplete")).unwrap();
+        std::fs::write(root.join("incomplete/meta.json"), b"{").unwrap();
+        let mut lib = Library::open(root.clone());
+        assert_eq!(lib.items.len(), PARALLEL_READS_AT + 14);
+        let rows = lib.views().items;
+        for (pos, row) in rows.iter().enumerate() {
+            let view: serde_json::Value = serde_json::from_str(row.get()).unwrap();
+            let i = rows.len() - pos;
+            assert_eq!(view["id"], format!("{i:016x}"));
+            assert_eq!(view["thumb"], i.is_multiple_of(2));
+            assert_eq!(view["poster"], i.is_multiple_of(3));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -439,7 +697,7 @@ mod tests {
         let (a, b) = ("1111111111111111", "2222222222222222");
         for id in [b, a] {
             let item = Item { id: id.into(), name: "Rain".into(), added: 10, ..Default::default() };
-            lib.items.insert(item, Previews { thumb: false, poster: false });
+            lib.items.insert(item);
         }
         let tied = state(&mut lib);
         assert_eq!(tied["items"][0]["id"], a);
@@ -456,6 +714,22 @@ mod tests {
         let remaining = state(&mut lib);
         assert_eq!(remaining["items"].as_array().unwrap().len(), 1);
         assert_eq!(remaining["items"][0]["id"], b);
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn opening_in_the_tray_defers_preview_discovery_until_the_first_view() {
+        let tmp = temp("lazy");
+        let root = tmp.join("lib");
+        let src = tmp.join("test.jpg");
+        std::fs::write(&src, b"image").unwrap();
+        let lib = Mutex::new(Library::open(root.clone()));
+        let id = import(&lib, &src).unwrap().id;
+        let mut reopened = Library::open(root);
+        assert!(reopened.items.pending[&id].0.is_none());
+        std::fs::write(reopened.dir(&id).join("thumb.jpg"), b"preview").unwrap();
+        assert_eq!(state(&mut reopened)["items"][0]["thumb"], true);
+        assert!(reopened.items.pending.is_empty());
         std::fs::remove_dir_all(tmp).unwrap();
     }
 
@@ -505,14 +779,18 @@ mod tests {
         assert_eq!(again.name, "Edited");
 
         // Simulate a deletion between starting the import and looking up the hash.
-        lib.lock().unwrap().removed_during_import = Some(Vec::new());
-        let duplicate = import_inner(&root, &src, false, |hash| {
+        lib.lock().unwrap().removed_during_import = Some(HashSet::new());
+        let duplicate = import_inner(&root, &src, false, |hash, legacy| {
             let mut lib = lib.lock().unwrap();
             lib.remove(&id);
-            lib.existing_for_import(hash)
-        })
-        .unwrap();
-        assert!(matches!(duplicate, Imported::Existing(item) if item.name == "Edited"));
+            lib.existing_for_import(hash, legacy)
+        });
+        assert!(matches!(duplicate, Err(e) if e.kind() == io::ErrorKind::NotFound));
+        {
+            let mut lib = lib.lock().unwrap();
+            lib.removed_during_import = Some(HashSet::from([id.clone()]));
+            assert!(lib.existing_for_import("1111111111111111", Some(&id)).is_err());
+        }
         assert!(!root.join(&id).exists());
         assert!(lib.lock().unwrap().items.is_empty());
         assert!(import_locked(&lib, &root, &tmp.join("missing.mp4"), false, |_, _| {}).is_err());
@@ -579,6 +857,19 @@ mod tests {
         }
         let mut lib = Library::open(root.clone());
         assert_eq!(lib.items.len(), 512);
+        let serial_open = || {
+            let mut items = Items::default();
+            for dir in std::fs::read_dir(&root).unwrap().flatten() {
+                if let Some(item) = read_item(&dir.path()) { items.insert(item); }
+            }
+            items
+        };
+        assert_eq!(serial_open().len(), lib.items.len());
+        eprintln!(
+            "512 folders, serial open {:?}, bounded open {:?}",
+            median(1, serial_open),
+            median(1, || Library::open(root.clone()))
+        );
         // Reproduce the snapshot and import index at f518ab2 on the same files in the same run.
         #[derive(Serialize)]
         struct OriginalView {

@@ -289,17 +289,7 @@ pub fn start(app: &AppHandle, id: &str) -> Result<(), String> {
 
 /// Imports the converted file in place of the original.
 fn finish(core: &Core, old: &common::Item, out: &Path) -> Result<String, String> {
-    let new = library::import_into(core, out, false, |item, dir| {
-        item.name = old.name.clone();
-        item.tags = old.tags.clone();
-        item.workshop = old.workshop.clone();
-        item.source_mtime = old.source_mtime;
-        let _ = library::write_meta(dir, item);
-    })
-    .map_err(|e| e.to_string())?;
-    if new.id != old.id {
-        core.replace_item(&old.id, &new.id);
-    }
+    let new = library::replace_from(core, old, out, None).map_err(|e| e.to_string())?;
     Ok(new.id)
 }
 

@@ -140,7 +140,8 @@ pub fn delete_items(core: State<'_, Core>, ids: Vec<String>) {
         return;
     }
     let ids: HashSet<_> = ids.into_iter().collect();
-    core.update_config(|c| {
+    let mut lib = core.library.lock().unwrap();
+    core.edit_config(|c| {
         c.assignments.retain(|_, v| !ids.contains(v));
         c.span.take_if(|v| ids.contains(v));
         c.rotation.pool.retain(|v| !ids.contains(v));
@@ -150,12 +151,11 @@ pub fn delete_items(core: State<'_, Core>, ids: Vec<String>) {
         c.rotation.display_pools.retain(|_, list| !list.is_empty());
         c.schedule.retain(|s| !ids.contains(&s.item));
     });
-    {
-        let mut lib = core.library.lock().unwrap();
-        for id in &ids {
-            lib.remove(id);
-        }
+    for id in &ids {
+        lib.remove(id);
     }
+    drop(lib);
+    core.poke();
     log(format!("deleted {} wallpaper(s) from the library", ids.len()));
     core.emit_state();
 }

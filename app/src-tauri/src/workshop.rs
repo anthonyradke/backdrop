@@ -22,6 +22,7 @@ use crate::{library, log, Core};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
@@ -463,11 +464,11 @@ pub fn local_items() -> Vec<Local> {
     out
 }
 
-fn local_item(id: &str) -> Option<Local> {
-    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) {
+fn local_item(roots: &[PathBuf], id: &str) -> Option<Local> {
+    if !valid_ws_id(id) {
         return None;
     }
-    content_dirs().into_iter().find_map(|root| read_local(&root.join(id), id))
+    roots.iter().find_map(|root| read_local(&root.join(id), id))
 }
 
 /// Everything Steam has downloaded. These were subscribed to on purpose, so unlike browsing the
@@ -492,13 +493,23 @@ pub fn import(core: &Core, id: &str) -> Result<Item, String> {
     if let Some(item) = core.library.lock().unwrap().items.values().find(|i| i.workshop.as_deref() == Some(id)) {
         return Ok(item.clone());
     }
-    let local = local_item(id).ok_or("Steam hasn't downloaded this one yet")?;
+    let local = local_item(&content_dirs(), id).ok_or("Steam hasn't downloaded this one yet")?;
+    let item = import_local(core, &local)?;
+    core.emit_state();
+    Ok(item)
+}
+
+fn import_local(core: &Core, local: &Local) -> Result<Item, String> {
+    let id = local.id.as_str();
+    let stamp = common::download_stamp(&local.src);
     let item = library::import_into(core, &local.src, true, |item, dir| {
         if !local.title.trim().is_empty() {
             item.name = local.title.trim().to_string();
         }
         item.workshop = Some(id.to_string());
-        item.source_mtime = common::newest_mtime(&local.src);
+        if let Some(stamp) = &stamp {
+            stamp.apply(item);
+        }
         if item.kind == Kind::Web {
             // HTML wallpapers get no client thumbnail, so use Wallpaper Engine's preview if it's a JPEG.
             if let Some(prev) = std::fs::read_dir(&local.src).ok().and_then(|rd| {
@@ -522,6 +533,9 @@ pub fn import(core: &Core, id: &str) -> Result<Item, String> {
         match lib.items.get_mut(&item.id) {
             Some(known) => {
                 known.workshop = Some(id.to_string());
+                if let Some(stamp) = &stamp {
+                    stamp.apply(known);
+                }
                 let known = known.clone();
                 let _ = lib.save_meta(&known);
                 known
@@ -531,64 +545,65 @@ pub fn import(core: &Core, id: &str) -> Result<Item, String> {
     } else {
         item
     };
-    core.emit_state();
     log(format!("imported workshop item {id} as {}", item.id));
     Ok(item)
 }
 
 /// Workshop wallpapers Steam has updated since they were imported: the library item, and the
 /// download it should be replaced with.
-fn updated(core: &Core) -> Vec<(Item, Local)> {
-    let items: Vec<Item> = core.library.lock().unwrap().items.values().filter(|i| i.workshop.is_some()).cloned().collect();
+fn updated(
+    library: &Mutex<library::Library>,
+    roots: impl FnOnce() -> Vec<PathBuf>,
+) -> Vec<(Item, Local, common::DownloadStamp)> {
+    // Keep only the lookup keys while reading Steam's folders.
+    let items: Vec<_> = library.lock().unwrap().items.values()
+        .filter_map(|i| i.workshop.as_ref().map(|ws| {
+            (i.id.clone(), ws.clone(), i.source_mtime, i.source_files.clone())
+        }))
+        .collect();
+    if items.is_empty() {
+        return vec![];
+    }
+    let roots = roots();
     let mut out = vec![];
-    for item in items {
-        let Some(local) = item.workshop.as_deref().and_then(local_item) else { continue };
-        let Some(mtime) = common::newest_mtime(&local.src) else { continue };
-        match item.source_mtime {
-            // Imported before these times were kept: this is the baseline.
-            None => {
-                let mut lib = core.library.lock().unwrap();
-                if let Some(known) = lib.items.get_mut(&item.id) {
-                    known.source_mtime = Some(mtime);
-                    let known = known.clone();
-                    let _ = lib.save_meta(&known);
-                }
+    for (id, workshop, previous, files) in items {
+        let Some(local) = local_item(&roots, &workshop) else { continue };
+        let Some(stamp) = common::download_stamp(&local.src) else { continue };
+        // A legacy package may already have missed a loose-file update. Revalidate it
+        // once, even when the newest timestamp still belongs to the same package.
+        let changed = if files.is_some() {
+            files != stamp.files
+        } else {
+            matches!(local.kind, WsKind::Scene) || previous.is_some_and(|had| stamp.mtime > had)
+        };
+        if !changed && previous.is_some() && files == stamp.files {
+            continue;
+        }
+        let mut lib = library.lock().unwrap();
+        let Some(known) = lib.items.get(&id) else { continue };
+        if known.workshop.as_ref() != Some(&workshop) || known.source_mtime != previous || known.source_files != files {
+            continue;
+        }
+        if changed {
+            out.push((known.clone(), local, stamp));
+        } else {
+            // A file or HTML folder imported before these details were kept.
+            let mut baseline = known.clone();
+            stamp.apply(&mut baseline);
+            if lib.save_meta(&baseline).is_ok() {
+                *lib.items.get_mut(&id).unwrap() = baseline;
             }
-            Some(had) if mtime > had => out.push((item, local)),
-            Some(_) => {}
         }
     }
     out
 }
 
-/// Replaces a workshop wallpaper with Steam's newer download. The new copy keeps the old one's name,
-/// properties and place (displays, spanning, rotation), and the old one goes.
-fn update(core: &Core, old: &Item, local: &Local) -> Result<(), String> {
-    let mtime = common::newest_mtime(&local.src);
-    let new = library::import_into(core, &local.src, true, |item, dir| {
-        item.name = old.name.clone();
-        item.properties = old.properties.clone();
-        item.tags = old.tags.clone();
-        item.workshop = old.workshop.clone();
-        item.source_mtime = mtime;
-        if let Err(e) = library::write_meta(dir, item) {
-            log(format!("workshop update {}: couldn't save its details: {e}", item.id));
-        }
-    })
-    .map_err(|e| e.to_string())?;
-    if new.id == old.id {
-        // Same content (Steam touched the files): just remember the new time.
-        let mut lib = core.library.lock().unwrap();
-        if let Some(known) = lib.items.get_mut(&old.id) {
-            known.source_mtime = mtime;
-            let known = known.clone();
-            let _ = lib.save_meta(&known);
-        }
-        return Ok(());
+fn update(core: &Core, old: &Item, local: &Local, stamp: &common::DownloadStamp) -> Result<(), String> {
+    let new = library::replace_from(core, old, &local.src, Some(stamp)).map_err(|e| e.to_string())?;
+    if new.id != old.id {
+        core.emit_state();
+        log(format!("workshop item {}: updated, {} replaces {}", local.id, new.id, old.id));
     }
-    core.replace_item(&old.id, &new.id);
-    log(format!("workshop item {}: updated, {} replaces {}", old.workshop.as_deref().unwrap_or("?"), new.id, old.id));
-    core.emit_state();
     Ok(())
 }
 
@@ -717,8 +732,8 @@ pub fn spawn(app: AppHandle) {
         ticks += 1;
         // The first check comes a minute after starting, then every ten minutes.
         if ticks % UPDATE_EVERY == 12 && core.config.lock().unwrap().workshop_updates {
-            for (item, local) in updated(&core) {
-                if let Err(e) = update(&core, &item, &local) {
+            for (item, local, stamp) in updated(&core.library, content_dirs) {
+                if let Err(e) = update(&core, &item, &local, &stamp) {
                     log(format!("workshop update for {}: {e}", item.id));
                 }
             }
@@ -729,12 +744,17 @@ pub fn spawn(app: AppHandle) {
             core.emit_state();
         }
         let ids = core.workshop.lock().unwrap().pending().to_vec();
+        if ids.is_empty() {
+            continue;
+        }
+        let roots = content_dirs();
         for id in ids {
-            if local_item(&id).is_none() {
-                continue;
-            }
-            if let Err(e) = import(&core, &id) {
-                log(format!("workshop item {id}: {e}"));
+            let Some(local) = local_item(&roots, &id) else { continue };
+            let imported = core.library.lock().unwrap().items.values().any(|i| i.workshop.as_ref() == Some(&id));
+            if !imported {
+                if let Err(e) = import_local(&core, &local) {
+                    log(format!("workshop item {id}: {e}"));
+                }
             }
             // Either way, don't keep retrying the same item every few seconds.
             core.workshop.lock().unwrap().remove_pending(&id);
@@ -756,6 +776,79 @@ pub fn valid_ws_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_scenes_recheck_once_then_notice_older_assets_and_deletions() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let tmp = std::env::temp_dir().join(format!("backdrop-ws-scene-{}", std::process::id()));
+        let src = tmp.join("downloads/41");
+        std::fs::create_dir_all(&src).unwrap();
+        let write = |name: &str, body: &[u8], seconds: u64| {
+            let path = src.join(name);
+            std::fs::write(&path, body).unwrap();
+            std::fs::File::options().write(true).open(path).unwrap()
+                .set_modified(UNIX_EPOCH + Duration::from_secs(seconds)).unwrap();
+        };
+        write("project.json", br#"{"type":"scene"}"#, 5000);
+        write("scene.json", b"{}", 4000);
+        write("one.tex", b"a", 2000);
+        let lib = Mutex::new(library::Library::open(tmp.join("library")));
+        let original = library::import(&lib, &src).unwrap();
+        {
+            let mut lib = lib.lock().unwrap();
+            let item = lib.items.get_mut(&original.id).unwrap();
+            item.workshop = Some("41".into());
+            item.source_mtime = Some(5000);
+        }
+        let roots = || vec![tmp.join("downloads")];
+        let check = || {
+            let changes = updated(&lib, roots);
+            assert_eq!(changes.len(), 1);
+            let stamp = &changes[0].2;
+            assert_eq!(stamp.mtime, 5000);
+            stamp.apply(lib.lock().unwrap().items.get_mut(&original.id).unwrap());
+            assert!(updated(&lib, roots).is_empty());
+        };
+        check();
+        write("one.tex", b"b", 3000);
+        check();
+        std::fs::remove_file(src.join("one.tex")).unwrap();
+        check();
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn updates_only_return_changed_downloads_and_keep_the_scan_time() {
+        let tmp = std::env::temp_dir().join(format!("backdrop-ws-check-{}", std::process::id()));
+        let root = tmp.join("library");
+        let lib = Mutex::new(library::Library::open(root.clone()));
+        assert!(updated(&lib, || panic!("no Workshop items")).is_empty());
+        let download = tmp.join("downloads/42");
+        std::fs::create_dir_all(&download).unwrap();
+        let video = download.join("test.mp4");
+        std::fs::write(&video, b"video").unwrap();
+        std::fs::write(download.join("project.json"), r#"{"type":"video","file":"test.mp4"}"#).unwrap();
+        let id = library::import(&lib, &video).unwrap().id;
+        lib.lock().unwrap().items.get_mut(&id).unwrap().workshop = Some("42".into());
+        let roots = || vec![tmp.join("downloads")];
+        let scan_time = common::download_stamp(&video).unwrap().mtime;
+        assert!(updated(&lib, roots).is_empty());
+        assert_eq!(library::Library::open(root).items[&id].source_mtime, Some(scan_time));
+        assert!(updated(&lib, roots).is_empty());
+        lib.lock().unwrap().items.get_mut(&id).unwrap().source_mtime = Some(scan_time - 1);
+        let changes = updated(&lib, || {
+            // A rename while the disk scan is in progress must be included.
+            lib.lock().unwrap().items.get_mut(&id).unwrap().name = "Renamed".into();
+            roots()
+        });
+        assert_eq!(changes.len(), 1);
+        let (old, local, stamp) = &changes[0];
+        assert_eq!(old.name, "Renamed");
+        assert_eq!(local.src, video);
+        assert_eq!(stamp.mtime, scan_time);
+        assert!(updated(&lib, Vec::new).is_empty());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
 
     #[test]
     fn pending_items_expire() {

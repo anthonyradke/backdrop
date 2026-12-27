@@ -6,7 +6,10 @@
 use crate::common::{self, safe_path, Item, Kind};
 use crate::library::Imported;
 use serde::Deserialize;
-use std::io;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::{self, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Where the unpacked wallpaper lives inside its library folder.
@@ -19,57 +22,130 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
 }
 
-struct Reader<'a> {
-    data: &'a [u8],
-    at: usize,
+fn read_u32(r: &mut impl Read) -> io::Result<u32> {
+    let mut b = [0; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
 }
 
-impl Reader<'_> {
-    fn u32(&mut self) -> io::Result<u32> {
-        let b = self.data.get(self.at..self.at + 4).ok_or_else(|| invalid("pkg: truncated"))?;
-        self.at += 4;
-        Ok(u32::from_le_bytes(b.try_into().unwrap()))
+fn read_string(r: &mut impl Read) -> io::Result<String> {
+    let len = read_u32(r)? as usize;
+    if len > 128 * 1024 {
+        return Err(invalid("pkg: invalid path length"));
     }
+    let mut bytes = vec![0; len];
+    r.read_exact(&mut bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
 
-    fn string(&mut self) -> io::Result<String> {
-        let n = self.u32()? as usize;
-        let b = self.data.get(self.at..self.at + n).ok_or_else(|| invalid("pkg: truncated"))?;
-        self.at += n;
-        Ok(String::from_utf8_lossy(b).into_owned())
+struct Entry {
+    path: PathBuf,
+    start: u64,
+    len: u64,
+}
+
+struct Package {
+    file: BufReader<File>,
+    entries: HashMap<PathBuf, Entry>,
+}
+
+fn asset_key(path: &Path) -> PathBuf {
+    if !cfg!(windows) {
+        return path.to_owned();
+    }
+    match path.to_str() {
+        Some(name) => PathBuf::from(name.to_lowercase()),
+        None => PathBuf::from(path.as_os_str().to_ascii_lowercase()),
     }
 }
 
-/// Unpacks a `scene.pkg`: a `PKGV....` version string, a file table, then the files.
-pub fn unpack(pkg: &Path, dest: &Path) -> io::Result<()> {
-    let data = std::fs::read(pkg)?;
-    let mut r = Reader { data: &data, at: 0 };
-    if !r.string()?.starts_with("PKGV") {
-        return Err(invalid("not a scene package"));
-    }
-    let count = r.u32()?;
-    if count > MAX_FILES {
-        return Err(invalid("pkg: too many files"));
-    }
-    let mut files = Vec::with_capacity(count as usize);
-    for _ in 0..count {
-        let (name, offset, len) = (r.string()?, r.u32()? as usize, r.u32()? as usize);
-        files.push((name, offset, len));
-    }
-    let base = r.at;
-    for (name, offset, len) in files {
-        let path = safe_path(&name).ok_or_else(|| invalid(format!("pkg: bad file name {name}")))?;
-        let start = base.checked_add(offset).ok_or_else(|| invalid("pkg: bad offset"))?;
-        let bytes = start
-            .checked_add(len)
-            .and_then(|end| data.get(start..end))
-            .ok_or_else(|| invalid(format!("pkg: {name} runs past the end")))?;
-        let out = dest.join(path);
-        if let Some(parent) = out.parent() {
-            std::fs::create_dir_all(parent)?;
+impl Package {
+    /// Packages can contain very large videos. Read and validate just the table up front.
+    fn open(path: &Path) -> io::Result<Self> {
+        let mut file = BufReader::with_capacity(64 * 1024, File::open(path)?);
+        let size = file.get_ref().metadata()?.len();
+        if !read_string(&mut file)?.starts_with("PKGV") {
+            return Err(invalid("not a scene package"));
         }
-        std::fs::write(out, bytes)?;
+        let count = read_u32(&mut file)?;
+        if count > MAX_FILES {
+            return Err(invalid("pkg: too many files"));
+        }
+        let mut entries = HashMap::new();
+        let mut end = 0;
+        for _ in 0..count {
+            let name = read_string(&mut file)?;
+            let path = safe_path(&name).ok_or_else(|| invalid(format!("pkg: bad file name {name}")))?;
+            let start = u64::from(read_u32(&mut file)?);
+            let len = u64::from(read_u32(&mut file)?);
+            end = end.max(start + len);
+            // A later entry for the same name replaces the earlier one.
+            entries.insert(asset_key(&path), Entry { path, start, len });
+        }
+        let base = file.stream_position()?;
+        if end > size.saturating_sub(base) {
+            return Err(invalid("pkg: file runs past the end"));
+        }
+        for e in entries.values_mut() {
+            e.start += base;
+        }
+        Ok(Self { file, entries })
     }
-    Ok(())
+
+    fn loose(&self, rel: &Path) -> bool {
+        let key = asset_key(rel);
+        key != Path::new(PKG) && !self.entries.contains_key(&key)
+    }
+
+    fn extract(mut self, dest: &Path) -> io::Result<u64> {
+        let mut ordered: Vec<_> = self.entries.into_values().collect();
+        ordered.sort_unstable_by_key(|e| e.start);
+        let mut folders = HashSet::new();
+        let mut at = self.file.stream_position()?;
+        let mut size = 0;
+        for e in ordered {
+            let path = dest.join(&e.path);
+            if let Some(parent) = path.parent() {
+                if folders.insert(parent.to_owned()) {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            if at != e.start {
+                self.file.seek(SeekFrom::Start(e.start))?;
+            }
+            let mut out = File::create(path)?;
+            if io::copy(&mut self.file.by_ref().take(e.len), &mut out)? != e.len {
+                return Err(invalid("pkg: truncated"));
+            }
+            at = e.start + e.len;
+            size += e.len;
+        }
+        Ok(size)
+    }
+
+    fn id(&mut self, root: &Path, src: &Path) -> io::Result<(String, Option<String>)> {
+        // Steam can replace the path between reading the table and copying its files.
+        // Always hash the open archive that will actually be extracted.
+        self.file.rewind()?;
+        let package = common::hash_reader(&mut self.file)?;
+        let loose = |dir: &Path| common::hash_dir_where(dir, |rel| self.loose(rel));
+        let extras = loose(src)?;
+        // Older versions used the package alone as the id. Reuse that item when the
+        // loose files still match, including after a Steam download that only changed dates.
+        let old = root.join(&package).join(DIR);
+        if old.is_dir() && loose(&old)? == extras {
+            return Ok((package, None));
+        }
+        let mut hash = Sha256::new();
+        hash.update(package.as_bytes());
+        hash.update(extras.as_bytes());
+        Ok((common::id_from_digest(&hash.finalize()), Some(package)))
+    }
+}
+
+#[cfg(test)]
+fn unpack(pkg: &Path, dest: &Path) -> io::Result<u64> {
+    Package::open(pkg)?.extract(dest)
 }
 
 #[derive(Deserialize, Default)]
@@ -90,34 +166,20 @@ pub fn project(dir: &Path) -> Option<Project> {
     project.kind.eq_ignore_ascii_case("scene").then_some(project)
 }
 
-fn copy_tree(from: &Path, to: &Path) -> io::Result<u64> {
-    std::fs::create_dir_all(to)?;
+fn copy_tree(src: &Path, dest: &Path, rel: &Path, package: Option<&Package>) -> io::Result<u64> {
+    std::fs::create_dir_all(dest.join(rel))?;
     let mut size = 0;
-    for e in std::fs::read_dir(from)?.flatten() {
-        let name = e.file_name();
-        if name == PKG {
-            continue;
-        }
-        let (src, dst) = (e.path(), to.join(name));
-        // Windows already returned each entry's type with the directory listing.
-        let folder = match e.file_type() {
-            Ok(t) if !t.is_symlink() => t.is_dir(),
-            _ => src.is_dir(),
-        };
-        if folder {
-            size += copy_tree(&src, &dst)?;
-        } else {
-            size += std::fs::copy(&src, &dst)?;
+    for entry in std::fs::read_dir(src.join(rel))? {
+        let entry = entry?;
+        let path = rel.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() || (kind.is_symlink() && entry.path().is_dir()) {
+            size += copy_tree(src, dest, &path, package)?;
+        } else if package.is_none_or(|pkg| pkg.loose(&path)) {
+            size += std::fs::copy(entry.path(), dest.join(path))?;
         }
     }
     Ok(size)
-}
-
-fn folder_size(dir: &Path) -> u64 {
-    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
-    rd.flatten().map(|e| {
-        e.metadata().map_or(0, |m| if m.is_dir() { folder_size(&e.path()) } else { m.len() })
-    }).sum()
 }
 
 /// Copies a scene wallpaper into the library, unpacking its package over the loose files.
@@ -126,27 +188,26 @@ pub fn import(
     root: &Path,
     src: &Path,
     meta: Project,
-    existing: impl FnOnce(&str) -> Option<Item>,
+    existing: impl FnOnce(&str, Option<&str>) -> io::Result<Option<Item>>,
 ) -> io::Result<Imported> {
     let pkg = src.join(PKG);
-    let packaged = pkg.is_file();
-    // Loose files are hashed together, so two scenes that share a project.json stay apart.
-    let id = if packaged { common::hash_file(&pkg)? } else { common::hash_dir(src)? };
-    if let Some(item) = existing(&id) {
+    let mut package = pkg.is_file().then(|| Package::open(&pkg)).transpose()?;
+    let (id, legacy) = match &mut package {
+        Some(pkg) => pkg.id(root, src)?,
+        None => (common::hash_dir(src)?, None),
+    };
+    if let Some(item) = existing(&id, legacy.as_deref())? {
         return Ok(Imported::Existing(item));
     }
     let dir = root.join(&id);
     let _ = std::fs::remove_dir_all(&dir);
     let out = dir.join(DIR);
     let result = (|| {
-        let copied = copy_tree(src, &out)?;
-        let size = if packaged {
-            unpack(&pkg, &out)?;
-            // The package can replace loose files, so count only the final contents.
-            folder_size(&out)
-        } else {
-            copied
-        };
+        // Skip files shadowed by the package. Count each output once while writing it.
+        let mut size = copy_tree(src, &out, Path::new(""), package.as_ref())?;
+        if let Some(pkg) = package {
+            size += pkg.extract(&out)?;
+        }
         if !out.join("project.json").is_file() {
             return Err(invalid("no project.json"));
         }
@@ -234,6 +295,63 @@ mod tests {
     }
 
     #[test]
+    fn package_id_and_extraction_use_the_same_open_file() {
+        let tmp = temp("swap");
+        let src = tmp.join("src");
+        let out = tmp.join("out");
+        std::fs::create_dir(&src).unwrap();
+        let file = src.join(PKG);
+        std::fs::write(&file, pkg(&[("scene.json", b"old")], "PKGV0024")).unwrap();
+        let mut opened = Package::open(&file).unwrap();
+        let before = opened.id(&out, &src).unwrap();
+        std::fs::rename(&file, tmp.join("previous.pkg")).unwrap();
+        std::fs::write(&file, pkg(&[("scene.json", b"new")], "PKGV0024")).unwrap();
+        assert_eq!(opened.id(&out, &src).unwrap(), before);
+        assert_ne!(Package::open(&file).unwrap().id(&out, &src).unwrap(), before);
+        opened.extract(&out).unwrap();
+        assert_eq!(std::fs::read(out.join("scene.json")).unwrap(), b"old");
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unicode_case_aliases_keep_the_last_table_entry_on_windows() {
+        let tmp = temp("aliases");
+        let file = tmp.join(PKG);
+        let out = tmp.join("out");
+        let mut bytes = pkg(&[("Ä.tex", b"x"), ("ä.tex", b"y")], "PKGV0001");
+        // Give the later table entry the earlier file offset.
+        bytes[26..30].copy_from_slice(&1u32.to_le_bytes());
+        bytes[44..48].copy_from_slice(&0u32.to_le_bytes());
+        std::fs::write(&file, bytes).unwrap();
+        assert_eq!(unpack(&file, &out).unwrap(), 1);
+        assert_eq!(std::fs::read(out.join("ä.tex")).unwrap(), b"x");
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn extracts_by_offset_and_counts_repeated_names_once() {
+        let tmp = temp("order");
+        let file = tmp.join(PKG);
+        let out = tmp.join("out");
+        let mut bytes = pkg(&[("a", b"x"), ("b", b"y"), ("a", b"z")], "PKGV0001");
+        // The 16-byte header is followed by three 13-byte entries. Swap the
+        // offsets of the last two. The first "a" is superseded by the last one.
+        bytes[34..38].copy_from_slice(&2u32.to_le_bytes());
+        bytes[47..51].copy_from_slice(&1u32.to_le_bytes());
+        std::fs::write(&file, &bytes).unwrap();
+        assert_eq!(unpack(&file, &out).unwrap(), 2);
+        assert_eq!(std::fs::read(out.join("a")).unwrap(), b"y");
+        assert_eq!(std::fs::read(out.join("b")).unwrap(), b"z");
+        // Even a superseded record must fit the archive before any output is written.
+        bytes[21..25].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(unpack(&file, &tmp.join("invalid")).is_err());
+        assert!(!tmp.join("invalid").exists());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
     fn refuses_files_outside_the_folder() {
         let tmp = temp("escape");
         let p = tmp.join("scene.pkg");
@@ -275,6 +393,52 @@ mod tests {
         assert_eq!(item.preview.as_deref(), Some("scene/textures/preview.jpg"));
         assert_eq!(item.size, project.len() as u64 + 2 + 3);
         assert_eq!(item.id, common::hash_dir(&src).unwrap());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
+    fn keeps_legacy_ids_until_a_visible_loose_file_changes() {
+        let tmp = temp("legacy");
+        let src = tmp.join("source");
+        let root = tmp.join("lib");
+        let manifest = br#"{"type":"scene","title":"Rain"}"#;
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join(PKG), pkg(&[("scene.json", b"{}")], "PKGV0024")).unwrap();
+        let legacy = common::hash_file(&src.join(PKG)).unwrap();
+        let old_dir = root.join(&legacy).join(DIR);
+        for dir in [&src, &old_dir] {
+            std::fs::create_dir_all(dir.join("textures")).unwrap();
+            std::fs::write(dir.join("project.json"), manifest).unwrap();
+            std::fs::write(dir.join("scene.json"), b"{}").unwrap();
+            std::fs::write(dir.join("textures/a.tex"), b"first").unwrap();
+        }
+        library::write_meta(&root.join(&legacy), &Item {
+            id: legacy.clone(),
+            name: "Renamed".into(),
+            kind: Kind::Scene,
+            file: format!("{DIR}/project.json"),
+            ..Default::default()
+        }).unwrap();
+        let lib = Mutex::new(Library::open(root.clone()));
+        std::fs::write(src.join("scene.json"), b"shadowed by the package").unwrap();
+        let same = library::import(&lib, &src).unwrap();
+        assert_eq!(same.id, legacy);
+        assert_eq!(same.name, "Renamed");
+
+        let extra = src.join("textures/a.tex");
+        std::fs::write(&extra, b"second").unwrap();
+        let changed = library::import(&lib, &src).unwrap();
+        assert_ne!(changed.id, legacy);
+        assert_eq!(changed.size, manifest.len() as u64 + 2 + 6);
+        let extracted = root.join(&changed.id).join(DIR);
+        assert_eq!(std::fs::read(extracted.join("textures/a.tex")).unwrap(), b"second");
+        assert_eq!(std::fs::read(extracted.join("scene.json")).unwrap(), b"{}");
+        assert_eq!(library::import(&lib, &src).unwrap().id, changed.id);
+        std::fs::remove_file(extra).unwrap();
+        let removed = library::import(&lib, &src).unwrap();
+        assert_ne!(removed.id, changed.id);
+        assert_ne!(removed.id, legacy);
+        assert_eq!(removed.size, manifest.len() as u64 + 2);
         std::fs::remove_dir_all(tmp).unwrap();
     }
 

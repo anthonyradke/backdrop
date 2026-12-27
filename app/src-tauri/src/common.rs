@@ -51,10 +51,12 @@ pub struct Item {
     /// `general.properties`), by property name. Unset ones keep the wallpaper's defaults.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub properties: BTreeMap<String, serde_json::Value>,
-    /// For workshop items: when Steam last wrote the download this came from (Unix seconds, the
-    /// newest file in it). A newer download is an update to import.
+    /// Last Workshop download, in Unix seconds, for single files and older libraries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_mtime: Option<i64>,
+    /// Directory entry names, sizes and modification times, including loose scene assets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_files: Option<String>,
     /// What the wallpaper costs to show, as the player last measured it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
@@ -155,7 +157,10 @@ pub fn id_from_digest(digest: &[u8]) -> String {
 }
 
 pub fn hash_file(path: &Path) -> std::io::Result<String> {
-    let mut f = std::fs::File::open(path)?;
+    hash_reader(std::fs::File::open(path)?)
+}
+
+pub fn hash_reader(mut f: impl Read) -> std::io::Result<String> {
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
@@ -170,15 +175,21 @@ pub fn hash_file(path: &Path) -> std::io::Result<String> {
 
 /// Like `hash_file`, for a folder: every file's path and contents, in a fixed order.
 pub fn hash_dir(dir: &Path) -> std::io::Result<String> {
+    hash_dir_where(dir, |_| true)
+}
+
+pub fn hash_dir_where(dir: &Path, include: impl Fn(&Path) -> bool) -> std::io::Result<String> {
     let mut files = vec![];
     let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for e in std::fs::read_dir(&d)? {
-            let p = e?.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else {
-                files.push(p);
+            let e = e?;
+            let t = e.file_type()?;
+            let path = e.path();
+            if t.is_dir() || (t.is_symlink() && path.is_dir()) {
+                stack.push(path);
+            } else if include(path.strip_prefix(dir).unwrap_or(&path)) {
+                files.push(path);
             }
         }
     }
@@ -202,25 +213,52 @@ pub fn hash_dir(dir: &Path) -> std::io::Result<String> {
     Ok(id_from_digest(&h.finalize()))
 }
 
-/// The newest modification time (Unix seconds) of a file, or of any file in a folder.
-pub fn newest_mtime(path: &Path) -> Option<i64> {
-    let secs = |m: std::fs::Metadata| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok().map(|d| d.as_secs() as i64);
-    if path.is_file() {
-        return std::fs::metadata(path).ok().and_then(secs);
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadStamp {
+    pub mtime: i64,
+    pub files: Option<String>,
+}
+
+impl DownloadStamp {
+    pub fn apply(&self, item: &mut Item) {
+        item.source_mtime = Some(self.mtime);
+        item.source_files.clone_from(&self.files);
+    }
+}
+
+/// A removed or replaced asset can leave the newest timestamp unchanged. Record a
+/// directory's metadata in stable order without opening its files on every sync.
+pub fn download_stamp(path: &Path) -> Option<DownloadStamp> {
+    let time = |m: &std::fs::Metadata| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok();
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.is_file() {
+        return Some(DownloadStamp { mtime: time(&meta)?.as_secs() as i64, files: None });
     }
     let mut newest = None;
+    let mut files = Vec::new();
     let mut stack = vec![path.to_path_buf()];
     while let Some(d) = stack.pop() {
-        for e in std::fs::read_dir(&d).ok()?.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if let Some(t) = e.metadata().ok().and_then(secs) {
-                newest = newest.max(Some(t));
+        for e in std::fs::read_dir(&d).ok()? {
+            let e = e.ok()?;
+            let meta = e.metadata().ok()?;
+            if meta.is_dir() {
+                stack.push(e.path());
+            } else {
+                let t = time(&meta)?;
+                newest = newest.max(Some(t.as_secs() as i64));
+                files.push((e.path(), meta.len(), t.as_nanos()));
             }
         }
     }
-    newest
+    files.sort_unstable();
+    let mut h = Sha256::new();
+    for (p, len, modified) in files {
+        h.update(p.strip_prefix(path).ok()?.as_os_str().as_encoded_bytes());
+        h.update([0]);
+        h.update(len.to_le_bytes());
+        h.update(modified.to_le_bytes());
+    }
+    Some(DownloadStamp { mtime: newest?, files: Some(id_from_digest(&h.finalize())) })
 }
 
 /// A display name from a file name: "my_cool-loop.mp4" -> "my cool loop".
@@ -466,9 +504,16 @@ mod tests {
         old.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000)).unwrap();
         let new = std::fs::File::create(dir.join("sub").join("b")).unwrap();
         new.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(5000)).unwrap();
-        assert_eq!(newest_mtime(&dir), Some(5000));
-        assert_eq!(newest_mtime(&dir.join("a")), Some(1000));
-        assert_eq!(newest_mtime(&dir.join("missing")), None);
+        drop((old, new));
+        let first = download_stamp(&dir).unwrap();
+        assert_eq!(first.mtime, 5000);
+        assert_eq!(download_stamp(&dir.join("a")), Some(DownloadStamp { mtime: 1000, files: None }));
+        assert_eq!(download_stamp(&dir.join("missing")), None);
+        assert_eq!(download_stamp(&dir).unwrap(), first);
+        std::fs::remove_file(dir.join("a")).unwrap();
+        let removed = download_stamp(&dir).unwrap();
+        assert_eq!(removed.mtime, first.mtime);
+        assert_ne!(removed.files, first.files);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
