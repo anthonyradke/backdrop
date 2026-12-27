@@ -10,6 +10,9 @@ var WE = window.WE || (window.WE = {});
 // Layers a scene's scripts may create over its life; more is a script stuck in a loop.
 const MAX_SCRIPT_LAYERS = 2000;
 
+// At most one extra 4K RGBA8 frame's worth of scratch textures can stay with their layers.
+const MAX_CACHED_BYTES = 32 * 1024 * 1024;
+
 // Looks a file up in the scene, then in the effects it uses, then in Wallpaper Engine's own assets.
 class Assets {
   constructor(base, stock) {
@@ -157,6 +160,10 @@ WE.sampleAnimation = function (anim, time) {
 
 function readsScene(name) {
   return name === "_rt_FullFrameBuffer" || name === "_rt_MipMappedFrameBuffer";
+}
+
+function poolKey(w, h) {
+  return `${Math.round(w)}x${Math.round(h)}`;
 }
 
 class Target {
@@ -307,13 +314,9 @@ function fill(v, n) {
 
 // Passes share these names with the shaders' `g_` uniforms that aren't set per material.
 function sharedUniforms(scene) {
-  return {
-    g_Time: scene.time,
-    g_Frametime: scene.dt,
-    g_Daytime: scene.daytime,
+  // Dimensions and the backing arrays for lights, parallax and audio live with the scene.
+  const values = scene.frameUniforms || {
     g_Screen: [scene.width, scene.height, scene.width / scene.height],
-    g_PointerPosition: scene.pointer,
-    g_PointerPositionLast: scene.pointerLast,
     g_ParallaxPosition: scene.parallax,
     g_TexelSize: [1 / scene.width, 1 / scene.height],
     g_TexelSizeHalf: [0.5 / scene.width, 0.5 / scene.height],
@@ -329,11 +332,18 @@ function sharedUniforms(scene) {
     g_EffectTextureProjectionMatrix: scene.identity,
     g_EffectTextureProjectionMatrixInverse: scene.identity,
     g_TextureReductionScale: 1,
-    g_SceneLights: scene.lightSpots, g_SceneLightColors: scene.lightColors, g_SceneLightCount: scene.lights.length,
+    g_SceneLights: scene.lightSpots, g_SceneLightColors: scene.lightColors,
     g_AudioSpectrum16Left: scene.audio16L, g_AudioSpectrum16Right: scene.audio16R,
     g_AudioSpectrum32Left: scene.audio32L, g_AudioSpectrum32Right: scene.audio32R,
     g_AudioSpectrum64Left: scene.audio64L, g_AudioSpectrum64Right: scene.audio64R,
   };
+  values.g_Time = scene.time;
+  values.g_Frametime = scene.dt;
+  values.g_Daytime = scene.daytime;
+  values.g_PointerPosition = scene.pointer;
+  values.g_PointerPositionLast = scene.pointerLast;
+  values.g_SceneLightCount = scene.lights.length;
+  return values;
 }
 
 // What a blend-mode name means on the GPU. The separate alpha factors match the engine's.
@@ -399,6 +409,30 @@ class Pass {
   constructor(layer, spec) {
     Object.assign(this, spec);
     this.layer = layer;
+    const s = layer.scene, u = this.program.uniforms;
+    // The input and target textures can change each draw. Their slots and uniform locations
+    // can't, so prepare those once, including the shader's unassigned white samplers.
+    const slots = { 0: null, ...this.textures };
+    for (const [i, name] of Object.entries(this.binds || {})) slots[i] = { rt: name };
+    for (let i = 1; i < 8; i++) if (u[`g_Texture${i}`] && !slots[i]) slots[i] = null;
+    this.slots = Object.entries(slots).map(([i, ref]) => {
+      const name = `g_Texture${i}`;
+      return {
+        index: +i, ref, sampler: u[name], resolution: u[`${name}Resolution`], texture: null,
+        useInput: i === "0" && !Object.hasOwn(this.binds || {}, i),
+        previous: ref?.rt === "previous" || ref?.rt === "prev",
+      };
+    });
+    const composite = (name) => typeof name === "string" && name.startsWith("_rt_imageLayerComposite_");
+    if (composite(this.target) || this.slots.some((slot) => composite(slot.ref?.rt))) s.usesComposites = true;
+    // Only linked uniforms count. The same shader source can also describe disabled effects.
+    this.changes = !!(u.g_Time || u.g_Frametime || u.g_Daytime || u.g_PointerPosition ||
+      u.g_PointerPositionLast || u.g_ParallaxPosition || Object.keys(u).some((k) => k.startsWith("g_AudioSpectrum")) ||
+      this.target || this.slots.some(({ index, ref, previous, sampler }) => {
+        if (!ref || previous) return false;
+        if (readsScene(ref.rt)) return index === 0 || sampler;
+        return ref.rt || ref.video || ref.frames?.length || ref === s.cover || ref === s.coverBefore;
+      }));
   }
 }
 
@@ -458,26 +492,33 @@ class ImageLayer extends Layer {
     } else this.uvMax = [1, 1];
   }
   resize(w, h) {
-    this.a?.delete(); this.b?.delete();
-    this.a = this.b = null;
+    this.a?.delete(); this.b?.delete(); this.cachedInput?.delete();
+    this.a = this.b = this.cachedInput = null;
+    this.cacheInput = false;
+    this.placement = null;
     this.w = w; this.h = h;
     this.ortho = M.ortho(0, w, 0, h);
   }
   // Most layers need scratch framebuffers only while they draw, so they share a pool. A layer other
   // layers read from keeps its own.
-  acquire() {
+  acquire(single = false) {
     const s = this.scene;
     if (this.kept) {
       if (!this.a) { this.a = new Target(s.gl, this.w, this.h, s.hdr); this.b = new Target(s.gl, this.w, this.h, s.hdr); }
       return [this.a, this.b];
     }
-    return [s.borrow(this.w, this.h), s.borrow(this.w, this.h)];
+    const pair = [s.borrow(this.w, this.h)];
+    if (!single) pair.push(s.borrow(this.w, this.h));
+    return pair;
   }
-  release(pair) { if (!this.kept) pair.forEach((t) => this.scene.giveBack(t)); }
+  release(pair) {
+    if (!this.kept) for (const t of pair) if (t !== this.cachedInput) this.scene.giveBack(t);
+  }
   dispose() {
     this.a?.delete();
     this.b?.delete();
-    this.a = this.b = null;
+    this.cachedInput?.delete();
+    this.a = this.b = this.cachedInput = null;
   }
   async buildEffects() {
     const s = this.scene;
@@ -531,24 +572,31 @@ class ImageLayer extends Layer {
     return m;
   }
   beforeRender() {}
+  chain() {
+    const chain = [this.base];
+    for (const e of this.effects) {
+      if (e.visible[0]) for (const p of e.passes) chain.push(p);
+    }
+    if (this.skin) chain.push(this.skin);
+    if (this.colorBlend) chain.push(this.colorBlend);
+    return chain;
+  }
   render() {
     if (!this.shown()) return;
     const s = this.scene, gl = s.gl;
     this.beforeRender();
-    const w = this.world(), r = this.rect(w);
-    const screen = this.screenMatrix(w, r);
-    const chain = [this.base];
-    for (const e of this.effects) if (e.visible[0]) chain.push(...e.passes);
-    if (this.skin) chain.push(this.skin);
-    if (this.colorBlend) chain.push(this.colorBlend);
+    const w = this.placement?.w || this.world(), r = this.placement?.r || this.rect(w);
+    const screen = this.placement?.screen || this.screenMatrix(w, r);
+    // An animated parent can move an otherwise fixed image.
+    if (!this.placement && this.fixedChain && !s.timelines.length && !s.parallaxOn) this.placement = { w, r, screen };
+    const chain = this.fixedChain || this.chain();
     if (this.model.passthrough && chain.length === 1) return;
     const passthrough = !!this.model.passthrough;
-    const pair = chain.length > 1 ? this.acquire() : null;
+    const pair = chain.length > 1 && !this.cachedInput ? this.acquire(this.cacheInput && chain.length === 2) : null;
     let drawing = pair?.[0]; // the first draw lands in A, then they alternate
-    let input = this.texture;
+    let input = this.cachedInput || this.texture;
     let effectInput = null, inTarget = false;
-    const quad = (x0, y0, x1, y1, u1, v1) => s.quad(x0, y0, x1, y1, u1, v1);
-    for (let i = 0; i < chain.length; i++) {
+    for (let i = this.cachedInput ? chain.length - 1 : 0; i < chain.length; i++) {
       const p = chain[i], first = i === 0, last = i === chain.length - 1;
       const target = p.target ? p.fbos?.get(p.target) ?? s.namedTarget(p.target) : null;
       const toScene = last && !target;
@@ -559,23 +607,24 @@ class ImageLayer extends Layer {
         mvp = M.mul(M.mul(screen, M.translate(cx, cy)), [w.scale[0], 0, 0, 0, 0, -w.scale[1], 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
       } else if (toScene) {
         mvp = screen;
-        if (first) quad(r.x0, r.y0, r.x1, r.y1, this.uvMax[0], this.uvMax[1]);
-        else quad(r.x0, r.y0, r.x1, r.y1, 1, 1);
+        if (first) s.quad(r.x0, r.y0, r.x1, r.y1, this.uvMax[0], this.uvMax[1]);
+        else s.quad(r.x0, r.y0, r.x1, r.y1);
       } else if (first) {
         if (passthrough) {
           mvp = screen;
-          if (this.fullscreen) quad(-1, -1, 1, 1, 1, 1); else quad(r.x0, r.y0, r.x1, r.y1, 1, 1);
+          if (this.fullscreen) s.quad(-1, -1, 1, 1); else s.quad(r.x0, r.y0, r.x1, r.y1);
         } else {
           mvp = this.ortho;
-          quad(0, 0, this.w, this.h, this.uvMax[0], this.uvMax[1], true);
+          s.quad(0, 0, this.w, this.h, this.uvMax[0], this.uvMax[1]);
         }
       } else {
         mvp = s.identity;
-        quad(-1, -1, 1, 1, 1, 1);
+        s.quad(-1, -1, 1, 1);
       }
       const blend = chain.length === 1 ? this.blending : toScene ? this.blending : "normal";
       gl.colorMask(true, true, true, !toScene);
       const geometry = p === this.skin ? this.puppet : null;
+      if (last && this.cacheInput) this.cachedInput = input;
       s.drawPass(p, dest, input, inTarget ? effectInput : null, { mvp, blend, layer: this, geometry });
       if (target) {
         if (!inTarget) { effectInput = input; inTarget = true; }
@@ -634,6 +683,7 @@ WE.Scene = class {
     this.lights = [];
     this.paused = false;
     this.running = false;
+    this.still = false;
     this.fps = 30;
   }
 
@@ -710,7 +760,7 @@ WE.Scene = class {
     this.quadBuf = gl.createBuffer();
     gl.bindVertexArray(this.quadVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.quadBuf);
-    gl.bufferData(gl.ARRAY_BUFFER, 20 * 6 * 4, gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, 20 * 6, gl.DYNAMIC_DRAW);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, 0);
     gl.enableVertexAttribArray(1);
@@ -751,8 +801,54 @@ WE.Scene = class {
     this.wantsAudio = programs.some((p) => p && Object.keys(p.uniforms || {}).some((u) => u.startsWith("g_AudioSpectrum")))
       || (this.scripts || []).some((s) => s.source.includes("registerAudioBuffers"));
     if (!this.layers.some((l) => l.base || l.draws)) throw new Error("nothing in this scene could be drawn");
+    this.planFrames();
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     return this;
+  }
+
+  planFrames() {
+    // A script can edit any layer, toggle effects or add new ones at any time.
+    if (this.scripts?.length) return;
+    const animated = new Set(this.timelines.map((t) => t.owner));
+    const partial = new Set(), candidates = [];
+    this.still = !animated.size && !this.videos.length && !this.parallaxOn && !this.wantsAudio && !this.wantsMedia;
+    for (const l of this.order) {
+      if (l.draws || l.skin) this.still = false; // particles, models and puppets
+      if (!l.base) continue;
+      // A partial write can leave pixels from the previous borrower. Preserve the pool's
+      // order for every layer of that size, including effects that a timeline can enable.
+      if (animated.has(l)) {
+        if (l.effects.length || l.skin || l.colorBlend) {
+          if (l.textValue) return; // animated text can move between pool sizes
+          partial.add(poolKey(l.w, l.h));
+        }
+        continue;
+      }
+      const chain = l.fixedChain = l.chain();
+      if (chain.some((p) => p.changes)) this.still = false;
+      if (chain.length < 2) continue;
+      const offscreen = chain.slice(0, -1);
+      const fills = offscreen.every((p, i) => p.program.quadPosition === "projected" || (i > 0 && p.program.quadPosition === "clip"));
+      if (!fills || l.model.passthrough || l.skin) {
+        partial.add(poolKey(l.w, l.h));
+        this.still = false;
+      } else if (!chain.at(-1).target && !offscreen.some((p) => p.changes)) {
+        candidates.push(l);
+      }
+    }
+    // Composites can expose either scratch buffer to other layers, even for writing.
+    if (this.still || this.usesComposites) return;
+    let remaining = MAX_CACHED_BYTES;
+    for (const l of candidates) {
+      // A normal image's offscreen passes use layer-local coordinates. Keep their last
+      // result in place and still run the final pass with the live camera and blending.
+      if (partial.has(poolKey(l.w, l.h))) continue;
+      const bytes = Math.max(1, Math.round(l.w)) * Math.max(1, Math.round(l.h)) * (this.hdr ? 8 : 4);
+      if (bytes > 0 && bytes <= remaining) {
+        l.cacheInput = true;
+        remaining -= bytes;
+      }
+    }
   }
 
   // A layer a script makes while the scene runs. It goes on top; until it has loaded it isn't drawn.
@@ -876,7 +972,7 @@ WE.Scene = class {
   }
 
   borrow(w, h) {
-    const key = `${Math.round(w)}x${Math.round(h)}`;
+    const key = poolKey(w, h);
     return this.pool.get(key)?.pop() || Object.assign(new Target(this.gl, w, h, this.hdr), { key });
   }
   giveBack(t) {
@@ -1005,6 +1101,9 @@ WE.Scene = class {
   // Top-left, bottom-right, with texture v running down the picture as the corners go.
   quad(x0, y0, x1, y1, u1 = 1, v1 = 1) {
     const d = this.quadData, gl = this.gl;
+    // This buffer belongs only to quads. Repeated full-screen passes often change just
+    // the input texture or uniforms, so leave their six vertices on the GPU.
+    if (d[0] === x0 && d[1] === y1 && d[6] === y0 && d[10] === x1 && d[13] === u1 && d[4] === v1) return;
     d[0] = x0; d[1] = y1; d[2] = 0; d[3] = 0; d[4] = v1;
     d[5] = x0; d[6] = y0; d[7] = 0; d[8] = 0; d[9] = 0;
     d[10] = x1; d[11] = y1; d[12] = 0; d[13] = u1; d[14] = v1;
@@ -1041,56 +1140,47 @@ WE.Scene = class {
   drawPass(p, dest, input, previous, o) {
     const gl = this.gl, prog = p.program, u = prog.uniforms;
     // Sampling the destination would be a feedback loop, so copies are made before binding it.
-    const bound = [];
-    const slots = { ...p.textures };
-    if (input) slots[0] = input;
-    if (p.binds) {
-      for (const [i, name] of Object.entries(p.binds)) {
-        if (name === "previous" || name === "prev") slots[i] = previous || input;
-        else slots[i] = { rt: name };
-      }
-    }
     let t0 = null;
     gl.useProgram(prog.prog);
-    for (const [i, ref] of Object.entries(slots)) {
+    for (const slot of p.slots) {
+      const ref = slot.previous ? previous || input : (slot.useInput && input) || slot.ref;
+      slot.texture = null;
+      if (!ref) continue;
       // Shader metadata includes defaults from disabled branches. Resolving one of those can
       // copy the entire scene for every particle system, even with refraction switched off.
-      const name = `g_Texture${i}`;
-      if (readsScene(ref?.rt) && !u[name]) {
-        const res = u[`${name}Resolution`];
+      if (readsScene(ref.rt) && !slot.sampler) {
+        const res = slot.resolution;
         if (res) gl.uniform4f(res.loc, this.fbWidth, this.fbHeight, this.fbWidth, this.fbHeight);
         continue;
       }
       let t = this.resolveSlot(p, ref);
       if (t === dest) t = this.black;
-      if (+i === 0) t0 = t;
-      bound.push([+i, t]);
+      if (slot.index === 0) t0 = t;
+      slot.texture = t;
     }
     if (dest === this.sceneTarget && !o.noCount) this.draws = (this.draws || 0) + 1;
 
     gl.bindFramebuffer(gl.FRAMEBUFFER, dest.fb);
     gl.viewport(0, 0, dest.width, dest.height);
     applyBlend(gl, o.blend);
-    for (const [i, t] of bound) {
-      gl.activeTexture(gl.TEXTURE0 + i);
-      gl.bindTexture(gl.TEXTURE_2D, t.tex);
-      const name = `g_Texture${i}`;
-      if (u[name]) gl.uniform1i(u[name].loc, i);
-      const res = u[`${name}Resolution`];
-      if (res) gl.uniform4f(res.loc, t.texWidth, t.texHeight, t.width, t.height);
-    }
-    // Any declared sampler nothing was given to reads as opaque white, not as a stale texture.
-    for (let i = 0; i < 8; i++) {
-      const name = `g_Texture${i}`;
-      if (u[name] && !bound.some(([b]) => b === i)) {
-        gl.activeTexture(gl.TEXTURE0 + i);
-        gl.bindTexture(gl.TEXTURE_2D, this.white.tex);
-        gl.uniform1i(u[name].loc, i);
+    // Each pass starts and ends on unit zero. A sampler's unit belongs to the linked
+    // program and stays fixed even when a new texture is bound to it.
+    let unit = 0;
+    for (const slot of p.slots) {
+      const t = slot.texture, sampler = slot.sampler, res = slot.resolution;
+      if (!t && !sampler) continue;
+      if (unit !== slot.index) { unit = slot.index; gl.activeTexture(gl.TEXTURE0 + unit); }
+      gl.bindTexture(gl.TEXTURE_2D, (t || this.white).tex);
+      if (sampler && sampler.unit !== unit) {
+        gl.uniform1i(sampler.loc, unit);
+        if (sampler.type === gl.SAMPLER_2D) sampler.unit = unit;
       }
+      if (t && res) gl.uniform4f(res.loc, t.texWidth, t.texHeight, t.width, t.height);
     }
-    gl.activeTexture(gl.TEXTURE0);
+    if (unit !== 0) gl.activeTexture(gl.TEXTURE0);
     const frame = this.frameUniforms;
-    for (const k in frame) if (u[k]) setUniform(gl, u[k], frame[k]);
+    prog.sharedKeys ||= Object.keys(frame).filter((k) => u[k]);
+    for (const k of prog.sharedKeys) setUniform(gl, u[k], frame[k]);
     const l = o.layer;
     const set = (k, v) => { if (u[k]) setUniform(gl, u[k], v); };
     set("g_ModelViewProjectionMatrix", o.mvp);
@@ -1106,7 +1196,7 @@ WE.Scene = class {
     set("g_Alpha", l.alpha[0]);
     set("g_Color", l.color);
     set("g_CompositeColor", l.color);
-    set("g_Color4", [l.color[0], l.color[1], l.color[2], l.alpha[0]]);
+    if (u.g_Color4) set("g_Color4", [l.color[0], l.color[1], l.color[2], l.alpha[0]]);
     this.spriteUniforms(u, t0, l);
     for (const c of p.constants) set(c.name, c.value);
     if (o.set) o.set(set);
@@ -1126,15 +1216,19 @@ WE.Scene = class {
   // Animated textures are sheets of frames; shaders get where the current frame sits.
   spriteUniforms(u, t, layer) {
     const gl = this.gl;
-    if (u.g_Texture0Rotation) gl.uniform4f(u.g_Texture0Rotation.loc, 1, 0, 0, 1);
-    if (u.g_Texture0Translation) gl.uniform2f(u.g_Texture0Translation.loc, 0, 0);
-    if (!t?.frames?.length) return;
-    let total = 0;
-    for (const f of t.frames) total += f.time || 0.0001;
-    let at = this.time % total, frame = t.frames[0];
+    if (!t?.frames?.length) {
+      if (u.g_Texture0Rotation) gl.uniform4f(u.g_Texture0Rotation.loc, 1, 0, 0, 1);
+      if (u.g_Texture0Translation) gl.uniform2f(u.g_Texture0Translation.loc, 0, 0);
+      return;
+    }
+    let frame = t.frames[0];
     // Scripts can hold a sheet on one frame, a clock's AM/PM for instance.
     if (layer?.heldFrame != null) frame = t.frames[Math.min(t.frames.length - 1, Math.max(0, layer.heldFrame))];
-    else for (const f of t.frames) { at -= f.time || 0.0001; if (at <= 0) { frame = f; break; } }
+    else {
+      t.duration ??= t.frames.reduce((sum, f) => sum + (f.time || 0.0001), 0);
+      let at = this.time % t.duration;
+      for (const f of t.frames) { at -= f.time || 0.0001; if (at <= 0) { frame = f; break; } }
+    }
     const tw = t.texWidth, th = t.texHeight;
     if (t.images?.length > 1 && t.images[frame.image]) { gl.bindTexture(gl.TEXTURE_2D, t.images[frame.image]); }
     if (u.g_Texture0Rotation) gl.uniform4f(u.g_Texture0Rotation.loc, frame.w / tw, frame.wy / th, frame.hx / tw, frame.h / th);
@@ -1281,7 +1375,7 @@ ${fs}`]]) {
     const tick = (now) => {
       if (!this.running) return;
       if (this.paused) { this.raf = 0; return; }
-      this.raf = requestAnimationFrame(tick);
+      this.raf = this.still ? 0 : requestAnimationFrame(tick);
       if (now < due - 2) return;
       const interval = 1000 / this.fps;
       due = now - due > interval ? now + interval : due + interval;
@@ -1289,13 +1383,14 @@ ${fs}`]]) {
       last = now;
       // How long drawing takes, which the player reports as the wallpaper's cost.
       const t0 = performance.now();
-      this.renderAt(clock);
+      // A still scene has no next frame to fill in cropped margins after a fit change.
+      this.renderAt(clock, this.still);
       const st = (this.stats ||= { frames: 0, ms: 0 });
       st.frames++;
       st.ms += performance.now() - t0;
     };
     this.resumeFrames = () => {
-      if (!this.running || this.raf) return;
+      if (!this.running || this.raf || (this.still && this.frame)) return;
       last = performance.now();
       this.raf = requestAnimationFrame(tick);
     };

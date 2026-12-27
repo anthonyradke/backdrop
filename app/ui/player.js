@@ -11,15 +11,24 @@ const report = (msg) => invoke("player_log", { msg: String(msg) }).catch(() => {
 window.addEventListener("error", (e) => report(`script error: ${e.message}`));
 window.addEventListener("unhandledrejection", (e) => report(`unhandled: ${e.reason}`));
 let el = null;
+let visible = null; // The last layer that made it to the screen, even while its successor loads.
 
 function url(src, base = BASE) {
   return base + src.split("/").map(encodeURIComponent).join("/");
 }
 
-// Each wallpaper is one `.layer` element. A new one fades in over the old once it can show
-// something, and then every other layer goes, so nothing is left playing underneath, however
-// quickly wallpapers change and whether or not the new one loads.
+// Keep the outgoing picture for the crossfade, but stop its playback right away. A layer
+// superseded before it became visible can release its decoder or WebGL context immediately.
 function swap(p) {
+  if (el) {
+    clearTimeout(el.rebuild);
+    cancelAnimationFrame(el.revealFrame);
+    el.requests.abort();
+    if (el !== visible) dispose(el);
+    else if (el.scene) el.scene.setPaused(true);
+    else if (el.tagName === "VIDEO") el.pause();
+    else if (el.tagName === "IFRAME") post(el, { paused: true, muted: true, volume: 0, speed: 1 });
+  }
   let next;
   if (p.kind === "video") {
     next = document.createElement("video");
@@ -28,18 +37,17 @@ function swap(p) {
     next.playsInline = true;
     next.preload = "auto";
     next.disablePictureInPicture = true;
-    next.addEventListener("loadeddata", () => reveal(next), { once: true });
+    next.addEventListener("loadeddata", () => reveal(next));
     next.addEventListener("loadedmetadata", () => { if (cur && el === next) applyFit(cur); });
-    let usedFallback = false;
     next.addEventListener("error", () => {
+      if (next !== el) return;
       const why = next.error?.message || next.error?.code;
-      if (!usedFallback && p.fallback) {
+      if (!next.dataset.base && p.fallback) {
         // Some WebViews can't stream video from a custom protocol; the loopback server always works.
-        usedFallback = true;
         report(`media:// couldn't play ${p.src} (${why}); switching to loopback`);
         next.dataset.base = p.fallback;
         next.src = url(p.src, p.fallback);
-        if (el === next && cur) show(cur);
+        playVideo(next, cur);
         return;
       }
       report(`can't play ${p.src}: ${why}`);
@@ -49,30 +57,23 @@ function swap(p) {
     next.src = url(p.src);
   } else if (p.kind === "scene") {
     next = document.createElement("canvas");
-    const scene = new WE.Scene(next, { base: url(p.src), stock: `${BASE}we-assets/`, log: report, screen: [p.rect[2], p.rect[3]], properties: p.properties });
-    next.scene = scene;
     const canvas = next;
+    const scene = canvas.scene = new WE.Scene(canvas, {
+      base: url(p.src), stock: `${BASE}we-assets/`, screen: [p.rect[2], p.rect[3]], properties: p.properties,
+      log: (msg) => { if (el === canvas) report(msg); },
+    });
     // A GPU reset or driver update takes the WebGL context away. The scene is rebuilt on a new
     // canvas once the GPU is back, or after a few seconds if the browser never says so.
-    let rebuild = null;
     canvas.addEventListener("webglcontextlost", (e) => {
+      if (scene.destroyed || el !== canvas || canvas.rebuild) return;
       e.preventDefault();
-      if (scene.destroyed || el !== canvas || !cur) return;
       report(`scene ${p.src}: lost the WebGL context; rebuilding`);
-      const again = () => { clearTimeout(rebuild); if (el === canvas && cur) { swap(cur); show(cur); } };
-      rebuild = setTimeout(again, 5000);
+      scene.setPaused(true);
+      const again = () => { if (el === canvas) show(cur, true); };
+      canvas.rebuild = setTimeout(again, 5000);
       canvas.addEventListener("webglcontextrestored", again, { once: true });
-    });
-    scene.load().then(() => {
-      if (el !== canvas) return;
-      show(cur);
-      scene.start();
-      reveal(canvas);
-      for (const w of scene.warnings.slice(0, 40)) report(`${p.src}: ${w}`);
-    }, (e) => {
-      report(`scene ${p.src} failed: ${e.message || e}`);
-      scene.destroy();
-      if (el === canvas) showPreview(p, canvas);
+      capture(cur);
+      updateActivity();
     });
   } else if (p.kind === "web") {
     next = document.createElement("iframe");
@@ -81,36 +82,79 @@ function swap(p) {
     // on the loopback server's origin (see loopback.rs). Without it, it gets an opaque origin.
     next.setAttribute("sandbox", p.web ? "allow-scripts allow-same-origin allow-forms allow-pointer-lock" : "allow-scripts");
     const frame = next;
-    next.addEventListener("load", () => { reveal(frame); if (cur && el === frame) show(cur); }, { once: true });
+    next.addEventListener("load", () => {
+      if (el !== frame) return;
+      if (!frame.ready) webReady(frame);
+      reveal(frame);
+    });
     next.src = url(p.src, p.web || BASE);
   } else {
     next = document.createElement("img");
     next.src = url(p.src);
-    const img = next;
-    next.decode().then(() => { if (cur && el === img) applyFit(cur); reveal(img); }, () => reveal(img));
+    next.decode().then(() => { if (el === next) applyFit(cur); reveal(next); }, () => reveal(next));
   }
+  next.requests = new AbortController();
   next.className = "layer";
   document.body.appendChild(next);
   el = next;
+  if (next.scene) loadScene(next, p);
+}
+
+// Scripts can read the cursor or create new layers. With fixed layers, check the compiled
+// uniforms and particle controls once, after load has settled all shader promises.
+async function needsPointer(scene) {
+  if (scene.parallaxOn || scene.scripts?.length || !scene.programs) return true;
+  for (const layer of scene.layers) {
+    for (const part of layer.parts || []) {
+      for (const control of part.sys.controls.values()) if (control.follow) return true;
+    }
+  }
+  const shaders = await Promise.allSettled(scene.programs.values());
+  return shaders.some(({ value }) => value?.uniforms && ("g_PointerPosition" in value.uniforms || "g_PointerPositionLast" in value.uniforms));
+}
+
+async function loadScene(canvas, p) {
+  const scene = canvas.scene;
+  try {
+    await scene.load();
+    if (el === canvas) canvas.wantsPointer = await needsPointer(scene);
+    // A load already in progress may have finished creating resources after disposal.
+    if (el !== canvas) return scene.destroy();
+    if (canvas.rebuild) return;
+    applyFit(cur);
+    applyScene(scene, cur);
+    scene.start();
+    if (scene.paused) scene.renderAt(scene.time, true);
+    reveal(canvas);
+    updateActivity();
+  } catch (e) {
+    if (el === canvas && canvas.rebuild) return;
+    scene.destroy();
+    if (el !== canvas) return;
+    report(`scene ${p.src} failed: ${e.message || e}`);
+    showPreview(p, canvas);
+  }
 }
 
 function reveal(node) {
-  requestAnimationFrame(() => {
-    // Superseded before it could show: the newer layer will clear it.
+  if (node !== el || node === visible || node.revealFrame) return;
+  node.revealFrame = requestAnimationFrame(() => {
     if (node !== el) return;
+    const previous = visible;
+    visible = node;
     node.classList.add("on");
-    setTimeout(() => {
-      for (const n of document.querySelectorAll(".layer")) if (n !== node && n !== el) dispose(n);
-    }, 700);
+    if (previous) setTimeout(() => dispose(previous), 700);
+    capture(cur);
   });
 }
 
 // A scene that can't run still has a picture of itself, which takes the canvas's place.
 async function showPreview(p, canvas) {
-  const project = await fetch(url(`${p.src}project.json`)).then((r) => r.json()).catch(() => null);
+  const project = await fetch(url(`${p.src}project.json`), { signal: canvas.requests.signal }).then((r) => r.json()).catch(() => null);
   if (el !== canvas) return;
   if (!project?.preview) return reveal(canvas);
   const img = document.createElement("img");
+  img.requests = canvas.requests;
   img.className = "layer";
   img.style.objectFit = "cover";
   img.src = url(p.src + project.preview);
@@ -126,7 +170,7 @@ function dispose(node) {
     node.pause();
     node.removeAttribute("src");
     node.load(); // releases the decoder
-  }
+  } else if (node.tagName === "IMG") node.removeAttribute("src");
   node.remove();
 }
 
@@ -139,136 +183,191 @@ function applyFit(p) {
     fit = w && h && w / h < innerWidth / innerHeight ? "contain" : "cover";
   }
   el.style.objectFit = fit;
-  el.scene?.setFit(fit, innerWidth, innerHeight);
+  if (el.scene && !el.rebuild && !el.scene.destroyed) el.scene.setFit(fit, innerWidth, innerHeight);
 }
-addEventListener("resize", () => { if (cur && el?.scene) applyFit(cur); });
+addEventListener("resize", () => { if (cur && (el?.scene || cur.fit === "height")) applyFit(cur); });
 
 // A full-size frame of the wallpaper becomes the system wallpaper underneath, so the desktop
 // matches before the player starts. A separate element does the grab so the visible one is never
 // switched to CORS mode.
-const captured = new Set();
-// Grabs that failed, by item, so a file that never decodes isn't tried on every update.
-const captureFailures = new Map();
+let pendingCapture;
 function capture(p) {
-  const id = p.capture;
-  if (!id || captured.has(id) || (captureFailures.get(id) || 0) >= 3) return;
-  captured.add(id);
-  // The element showing this wallpaper now; the timers below check it's still the one on screen.
-  const node = el;
-  const failed = (e) => {
-    captured.delete(id);
-    captureFailures.set(id, (captureFailures.get(id) || 0) + 1);
-    report(`no still frame for ${p.src}: ${e}`);
-  };
-  if (p.kind === "scene") {
-    // The frame comes from the renderer, once the scene has had time to settle.
-    setTimeout(() => {
-      const scene = node.scene;
-      if (el !== node || !scene?.running) { captured.delete(id); return; }
-      invoke("save_frame", { id, data: scene.frameDataUrl() }).catch(failed);
-    }, 4000);
-    return;
+  const node = el, id = p.capture;
+  if (pendingCapture && (pendingCapture.node !== node || pendingCapture.id !== id || node.rebuild)) {
+    clearTimeout(pendingCapture.timer);
+    pendingCapture.controller.abort();
+    pendingCapture = null;
   }
-  // Waits a moment so the visible player has settled on media:// or the loopback fallback.
-  setTimeout(() => {
-    if (el !== node) { captured.delete(id); return; }
-    const base = node.dataset.base || BASE;
-    grab(url(p.src, base), p.kind)
-      .catch((e) => (p.fallback && base !== p.fallback ? grab(url(p.src, p.fallback), p.kind) : Promise.reject(e)))
-      .then((data) => invoke("save_frame", { id, data }))
-      .catch(failed);
-  }, 2500);
+  // Start the settling delay when there's a picture. Loading a scene can take longer than
+  // the delay, and there's no guarantee another update will come along to retry it.
+  if (!id || pendingCapture || node !== visible || node.rebuild || p.kind === "web") return;
+  if (p.kind === "scene" && !node.scene?.running) return;
+  const job = pendingCapture = { node, id, controller: new AbortController() };
+  const { signal } = job.controller;
+  const delay = p.kind === "scene" ? 4000 : 2500;
+  let attempts = 0;
+  const save = async () => {
+    try {
+      let data;
+      if (node.scene) data = node.scene.frameDataUrl();
+      else {
+        const base = node.dataset.base || BASE;
+        try { data = await grab(url(p.src, base), p.kind, signal); }
+        catch (e) {
+          if (signal.aborted || !p.fallback || base === p.fallback) throw e;
+          data = await grab(url(p.src, p.fallback), p.kind, signal);
+        }
+      }
+      if (!signal.aborted) await invoke("save_frame", { id, data });
+    } catch (e) {
+      if (signal.aborted) return;
+      report(`no still frame for ${p.src}: ${e}`);
+      if (++attempts < 3) job.timer = setTimeout(save, delay);
+    }
+  };
+  job.timer = setTimeout(save, delay);
 }
 
-function grab(src, kind) {
+function grab(src, kind, signal) {
   return new Promise((resolve, reject) => {
-    let g;
-    const timer = setTimeout(() => { done(); reject("timeout"); }, 20000);
-    const done = () => { clearTimeout(timer); if (g?.tagName === "VIDEO") { g.removeAttribute("src"); g.load(); } };
-    const draw = (w, h) => {
-      // Big enough for a 4K screen, small enough to stay a few MB.
-      const k = Math.min(1, 3840 / Math.max(w, h));
-      const c = document.createElement("canvas");
-      c.width = Math.round(w * k);
-      c.height = Math.round(h * k);
-      c.getContext("2d").drawImage(g, 0, 0, c.width, c.height);
-      done();
-      try { resolve(c.toDataURL("image/jpeg", 0.9)); } catch (e) { reject(e); }
+    const video = kind === "video", g = document.createElement(video ? "video" : "img");
+    const timer = setTimeout(() => fail("timeout"), 20000);
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+      g.onloadedmetadata = g.onseeked = g.onloadeddata = g.onload = g.onerror = null;
+      g.removeAttribute("src");
+      if (video) g.load();
     };
-    if (kind === "video") {
-      g = document.createElement("video");
-      g.crossOrigin = "anonymous";
+    const fail = (e) => { done(); reject(e); };
+    const abort = () => fail("cancelled");
+    signal.addEventListener("abort", abort);
+    const draw = (w, h) => {
+      try {
+        if (!w || !h) throw new Error("empty frame");
+        // Big enough for a 4K screen, small enough to stay a few MB.
+        const k = Math.min(1, 3840 / Math.max(w, h));
+        const c = document.createElement("canvas");
+        c.width = Math.max(1, Math.round(w * k));
+        c.height = Math.max(1, Math.round(h * k));
+        c.getContext("2d").drawImage(g, 0, 0, c.width, c.height);
+        resolve(jpeg(c, signal));
+      } catch (e) { reject(e); }
+      finally { done(); }
+    };
+    g.crossOrigin = "anonymous";
+    g.onerror = () => fail("can't decode");
+    if (video) {
       g.muted = true;
       g.preload = "auto";
-      g.onloadedmetadata = () => { g.currentTime = Math.min(1, (g.duration || 2) / 2); };
+      g.onloadedmetadata = () => {
+        try { g.currentTime = Math.min(1, (g.duration || 2) / 2); }
+        catch {} // A stream that can't seek can still supply its first decoded frame.
+      };
       g.onseeked = () => draw(g.videoWidth, g.videoHeight);
-      g.onerror = () => { done(); reject("can't decode"); };
-    } else {
-      g = new Image();
-      g.crossOrigin = "anonymous";
-      g.onload = () => draw(g.naturalWidth, g.naturalHeight);
-      g.onerror = () => { done(); reject("can't decode"); };
-    }
+      g.onloadeddata = () => { if (!g.seeking) draw(g.videoWidth, g.videoHeight); };
+    } else g.onload = () => draw(g.naturalWidth, g.naturalHeight);
     g.src = src;
   });
 }
 
-const sameProps = (a, b) => JSON.stringify(a?.properties ?? {}) === JSON.stringify(b?.properties ?? {});
+// Let the browser encode away from the playback loop. The decoder can be released as
+// soon as its frame has been drawn, before the JPEG or its data URL is ready.
+async function jpeg(canvas, signal) {
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.9));
+  if (signal.aborted || !blob) throw new Error("no JPEG");
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
 
-function show(p) {
+const sameProps = (a, b) => a?.properties === b?.properties || JSON.stringify(a?.properties ?? {}) === JSON.stringify(b?.properties ?? {});
+
+function show(p, rebuild = false) {
   if (!p) return;
-  // A scene reads its properties as it loads, so new values mean loading it again; an HTML page
-  // gets them live (below).
-  if (!cur || cur.src !== p.src || cur.kind !== p.kind || (p.kind === "scene" && !sameProps(cur, p))) swap(p);
-  // A pause or resume starts the cost measurement over (see below).
-  if (cur?.paused !== p.paused) measured.node = null;
+  const old = cur;
   cur = p;
-  document.getElementById("shades").replaceChildren(...p.shade.map((s) => {
-    const strip = document.createElement("div");
-    strip.className = "shade";
-    strip.style.cssText = `left:${s.left}%;width:${s.width}%;bottom:${s.bottom}%`;
-    return strip;
-  }));
-  applyFit(p);
-  capture(p);
-  if (el.tagName === "VIDEO") {
-    el.muted = p.muted;
-    el.volume = p.volume;
-    el.defaultPlaybackRate = el.playbackRate = p.speed || 1;
-    const v = el;
-    if (p.paused) v.pause();
-    else {
-      v.play().catch((e) => {
-        // Only an autoplay refusal is worth retrying muted. pause() or a new src while play() is
-        // pending rejects it too, and that must not start the video again.
-        if (e?.name !== "NotAllowedError" || v !== el || cur?.paused) return;
-        v.muted = true;
-        v.play().catch((e) => report(`play() refused: ${e}`));
-      });
-    }
-  } else if (el.scene) {
-    el.scene.speed = p.speed || 1;
-    el.scene.setAudio?.(p.muted, p.volume);
-    el.scene.setPaused(p.paused);
-  } else if (el.tagName === "IFRAME") {
-    // HTML wallpapers can listen for this to stop their animation loop; webshim.js also acts on it.
-    post(el, { paused: p.paused, muted: p.muted, volume: p.volume, speed: p.speed });
-    sendProps(el, p);
+  // Scenes read properties while loading. An HTML page gets them live.
+  const changed = rebuild || !old || old.src !== p.src || old.kind !== p.kind || (p.kind === "scene" && !sameProps(old, p));
+  if (changed) swap(p);
+  if (!old || JSON.stringify(old.shade) !== JSON.stringify(p.shade)) {
+    document.getElementById("shades").replaceChildren(...p.shade.map((s) => {
+      const strip = document.createElement("div");
+      strip.className = "shade";
+      strip.style.cssText = `left:${s.left}%;width:${s.width}%;bottom:${s.bottom}%`;
+      return strip;
+    }));
   }
+  if ((changed || old.fit !== p.fit) && (!el.scene || el.scene.running)) applyFit(p);
+  if (el.tagName === "VIDEO") {
+    if (changed || old.muted !== p.muted) el.muted = p.muted;
+    if (el.volume !== p.volume) el.volume = p.volume;
+    if (changed || old.speed !== p.speed) el.defaultPlaybackRate = el.playbackRate = p.speed || 1;
+    if (changed || old.paused !== p.paused || (!p.paused && el.paused && !el.pendingPlay)) playVideo(el, p);
+  } else if (el.scene?.running && !el.rebuild) {
+    applyScene(el.scene, p, old);
+  } else if (el.tagName === "IFRAME" && el.ready) {
+    updateWeb(el, p, old);
+  }
+  capture(p);
+  updateActivity();
+}
+
+function playVideo(v, p) {
+  if (p.paused) {
+    v.pendingPlay = null;
+    v.pause();
+    return;
+  }
+  const attempt = v.pendingPlay = v.play();
+  const current = () => v === el && v.pendingPlay === attempt && !cur.paused;
+  attempt.catch((e) => {
+    // An old autoplay refusal can arrive after a pause, resume or switch to loopback.
+    if (e?.name !== "NotAllowedError" || !current()) return;
+    v.muted = true;
+    return v.play().catch((e) => { if (current()) report(`play() refused: ${e}`); });
+  }).finally(() => { if (v.pendingPlay === attempt) v.pendingPlay = null; });
+}
+
+function applyScene(scene, p, old) {
+  scene.speed = p.speed || 1;
+  scene.fps = p.sceneFps || 30;
+  if (old && old.sceneFps !== p.sceneFps) measure(null);
+  if (p.paused && !old?.paused) scene.setPaused(true);
+  if (old?.muted !== p.muted || old?.volume !== p.volume) scene.setAudio?.(p.muted, p.volume);
+  if (!p.paused && old?.paused !== false) scene.setPaused(false);
 }
 
 const post = (frame, msg) => { try { frame.contentWindow.postMessage({ backdrop: msg }, "*"); } catch {} };
 
+function webReady(frame) {
+  frame.ready = true;
+  frame.lastMedia = undefined;
+  updateWeb(frame, cur);
+}
+
+function updateWeb(frame, p, old) {
+  if (!old || old.paused !== p.paused || old.muted !== p.muted || old.volume !== p.volume || old.speed !== p.speed) {
+    post(frame, { paused: p.paused, muted: p.muted, volume: p.volume, speed: p.speed });
+  }
+  if (!old || !sameProps(old, p)) sendProps(frame, p);
+}
+
 // The page's properties as Wallpaper Engine passes them: every one from its project.json, each
 // with the user's value in place of the default.
 async function sendProps(frame, p) {
-  frame.schema ??= fetch(url(p.src.replace(/[^/]*$/, "") + "project.json")).then((r) => r.json()).then((j) => j?.general?.properties ?? {}, () => ({}));
+  const request = frame.propsRequest = {};
+  frame.schema ??= fetch(url(p.src.replace(/[^/]*$/, "") + "project.json"), { signal: frame.requests.signal })
+    .then((r) => r.json()).then((j) => j?.general?.properties ?? {}, () => ({}));
   const schema = await frame.schema;
-  if (el !== frame) return;
+  if (el !== frame || request !== frame.propsRequest) return;
   const props = {};
   for (const [k, def] of Object.entries(schema)) {
     if (!def || typeof def !== "object") continue;
-    props[k] = { ...def, value: k in (cur?.properties ?? {}) ? cur.properties[k] : def.value };
+    props[k] = { ...def, value: k in (p.properties ?? {}) ? p.properties[k] : def.value };
   }
   post(frame, { type: "props", data: props });
 }
@@ -278,78 +377,110 @@ addEventListener("message", (e) => {
   if (el?.tagName !== "IFRAME" || e.source !== el.contentWindow) return;
   const m = e.data?.backdropShim;
   if (!m || typeof m !== "object") return;
-  if (m.stats && typeof m.stats === "object") el.stats = m.stats;
-  if (m.wantsAudio) el.wantsAudio = true;
-  if (m.wantsMedia) el.wantsMedia = true;
-  if (m.ready && cur) show(cur);
+  if (m.stats && typeof m.stats === "object" && !cur.paused) el.stats = m.stats;
+  if (m.ready) webReady(el);
+  // A new document can load in the same iframe without the previous one's listeners.
+  if (m.ready || m.wantsAudio || m.wantsMedia) {
+    if (m.wantsAudio != null) el.wantsAudio = !!m.wantsAudio;
+    if (m.wantsMedia != null) el.wantsMedia = !!m.wantsMedia;
+    updateActivity();
+  }
 });
 
-// Scenes with parallax or cursor effects need the mouse, which never reaches a window behind the
-// desktop icons, so they ask where it is.
-setInterval(async () => {
-  const scene = el?.scene;
-  if (!scene?.running || scene.paused || !cur?.rect) return;
-  const pos = await invoke("cursor_position").catch(() => null);
+// A poll exists only while the current wallpaper needs it. Skip ticks when IPC is slow,
+// and ignore replies from before a pause or a layer change, even after a quick resume.
+function poll(command, ms, deliver, args) {
+  let current, timer;
+  return (node) => {
+    if (current === node) return;
+    clearInterval(timer);
+    current = node;
+    if (!node) return;
+    let busy = false;
+    const id = timer = setInterval(async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        const data = await invoke(command, args?.(node)).catch(() => null);
+        if (current === node && timer === id) await deliver(node, data);
+      } finally { busy = false; }
+    }, ms);
+  };
+}
+
+// Windows behind the desktop icons don't receive mouse events.
+const pointer = poll("cursor_position", 50, (node, pos) => {
   if (!pos) return;
   const [x, y, w, h] = cur.rect;
-  scene.setPointer(Math.min(1, Math.max(0, (pos[0] - x) / w)), Math.min(1, Math.max(0, (pos[1] - y) / h)), pos[2]);
-}, 50);
+  node.scene.setPointer(Math.min(1, Math.max(0, (pos[0] - x) / w)), Math.min(1, Math.max(0, (pos[1] - y) / h)), pos[2]);
+});
 
-// Scenes that react to music get what's playing on the computer. Asking is what keeps capture
-// running, so it stops by itself when no such scene is on screen.
-setInterval(async () => {
-  const node = el;
-  if (node?.tagName === "IFRAME" && node.wantsAudio && !cur?.paused) {
-    const levels = await invoke("audio_spectrum").catch(() => null);
-    if (levels && node === el) post(node, { type: "audio", data: levels });
-    return;
-  }
-  const scene = node?.scene;
-  if (!scene?.running || scene.paused || !scene.wantsAudio) return;
-  const levels = await invoke("audio_spectrum").catch(() => null);
-  if (levels) scene.setSpectrum(levels);
-}, 33);
+// Asking for levels is what keeps loopback capture running.
+const spectrum = poll("audio_spectrum", 33, (node, levels) => {
+  if (!levels) return;
+  if (node.scene) node.scene.setSpectrum(levels);
+  else post(node, { type: "audio", data: levels });
+});
 
-setInterval(async () => {
-  const node = el;
-  if (node?.tagName === "IFRAME" && node.wantsMedia && !cur?.paused) {
-    // A page has no cover cache of its own to speak of, so it gets the cover with every change.
-    const now = await invoke("now_playing", { have: node.coverTrack ?? null }).catch(() => null);
-    if (node !== el) return;
-    if (now?.cover) { node.cover = now.cover; node.coverTrack = now.track; }
-    post(node, { type: "media", data: now && { ...now, cover: now.cover ?? (now.track === node.coverTrack ? node.cover : null) } });
-    return;
-  }
-  const scene = node?.scene;
-  if (!scene?.running || scene.paused || !scene.wantsMedia) return;
-  scene.setMedia(await invoke("now_playing", { have: scene.coverTrack ?? null }).catch(() => null));
-}, 2000);
+const media = poll("now_playing", 2000, (node, now) => {
+  if (node.scene) return node.scene.setMedia(now);
+  // Album covers are data URLs. Keep one per track and don't copy it into the page
+  // every two seconds while nothing has changed.
+  if (now?.cover) { node.cover = now.cover; node.coverTrack = now.track; }
+  if (now && now.track === node.coverTrack) now.cover = node.cover;
+  const last = node.lastMedia;
+  if (now === last || (now && last && now.track === last.track && now.playing === last.playing &&
+      now.album === last.album && now.cover === last.cover)) return;
+  node.lastMedia = now;
+  post(node, { type: "media", data: now });
+}, (node) => ({ have: (node.scene || node).coverTrack ?? null }));
 
-// What the wallpaper costs to show, every 20 s while it plays (see Cost in common.rs). Paused
-// stretches start the count again, so they don't make a wallpaper look light.
-let measured = { node: null, at: 0, frames: 0, dropped: 0 };
-setInterval(() => {
-  const node = el, now = performance.now();
-  const fresh = measured.node !== node || cur?.paused;
-  const secs = (now - measured.at) / 1000;
-  const q = node?.tagName === "VIDEO" ? node.getVideoPlaybackQuality?.() : null;
-  let stats = null;
-  if (!fresh && cur && secs > 0) {
-    if (node.scene?.stats?.frames) {
+function updateActivity() {
+  const playing = !cur.paused && !el.rebuild && (el.scene?.running || el.tagName === "VIDEO" || el.tagName === "IFRAME");
+  const target = el.scene || el;
+  pointer(playing && el.wantsPointer && cur.rect ? el : null);
+  spectrum(playing && target.wantsAudio ? el : null);
+  media(playing && target.wantsMedia ? el : null);
+  // A still scene intentionally draws once. Measuring that as low FPS would mark it heavy.
+  measure(playing && !el.scene?.still ? el : null);
+}
+
+// Sample the first full 20 s of playback and each 20 s after that. Pauses discard the
+// partial sample so time asleep doesn't count against the frame rate.
+let measured, statsTimer;
+function measure(node) {
+  if (measured === node) return;
+  clearInterval(statsTimer);
+  measured = node;
+  if (!node) return;
+  if (node.scene) node.scene.stats = { frames: 0, ms: 0 };
+  if (node.tagName === "IFRAME") node.stats = null;
+  let at = performance.now(), quality = node.getVideoPlaybackQuality?.();
+  statsTimer = setInterval(() => {
+    const now = performance.now(), secs = (now - at) / 1000;
+    const q = node.getVideoPlaybackQuality?.();
+    let stats;
+    if (node.scene) {
       const st = node.scene.stats;
-      stats = { ms: st.ms / st.frames, fps: st.frames / secs, dropped: 0 };
-    } else if (q && q.totalVideoFrames > measured.frames) {
-      const n = q.totalVideoFrames - measured.frames;
-      stats = { ms: 0, fps: n / secs, dropped: (q.droppedVideoFrames - measured.dropped) / n };
+      if (st.frames) stats = { ms: st.ms / st.frames, fps: st.frames / secs, dropped: 0 };
+      node.scene.stats = { frames: 0, ms: 0 };
+    } else if (q && q.totalVideoFrames > quality.totalVideoFrames) {
+      const n = q.totalVideoFrames - quality.totalVideoFrames;
+      stats = { ms: 0, fps: n / secs, dropped: (q.droppedVideoFrames - quality.droppedVideoFrames) / n };
     } else if (node.tagName === "IFRAME" && node.stats) {
       stats = { ms: node.stats.busy, fps: node.stats.fps, dropped: 0 };
+      node.stats = null;
     }
-  }
-  if (stats) invoke("player_stats", { id: cur.src.split("/")[0], ...stats }).catch(() => {});
-  if (node?.scene) node.scene.stats = { frames: 0, ms: 0 };
-  measured = { node, at: now, frames: q?.totalVideoFrames ?? 0, dropped: q?.droppedVideoFrames ?? 0 };
-}, 20000);
+    if (stats && secs > 0) invoke("player_stats", { id: cur.src.split("/")[0], ...stats }).catch(() => {});
+    at = now;
+    quality = q;
+  }, 20000);
+}
 
-me.listen("player:update", (e) => show(e.payload));
-invoke("player_init").then((p) => { if (!p) report("no wallpaper assigned to this window"); show(p); }, report);
+// Subscribe before asking for the initial assignment. A newer event wins a race with init.
+me.listen("player:update", (e) => show(e.payload)).catch(report).then(() => invoke("player_init")).then((p) => {
+  if (cur) return;
+  if (!p) report("no wallpaper assigned to this window");
+  show(p);
+}, report);
 document.addEventListener("contextmenu", (e) => e.preventDefault());
