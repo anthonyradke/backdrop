@@ -5,6 +5,7 @@ use crate::engine::{read_displays, PlayerParams};
 use crate::{common, library, log, steamapi, update, workshop, Core, StateView};
 use base64::Engine as _;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::Instant;
 use tauri::{AppHandle, Manager, State, WebviewWindow};
@@ -26,17 +27,28 @@ pub struct ImportResult {
 async fn import_all(app: &AppHandle, paths: Vec<PathBuf>) -> ImportResult {
     let mut res = ImportResult { ids: vec![], errors: vec![] };
     let core = app.state::<Core>();
+    let mut last = Instant::now();
+    let mut pending = false;
     for path in paths {
         let a = app.clone();
         let out = tauri::async_runtime::spawn_blocking(move || library::import_into(&a.state::<Core>(), &path, false, |_, _| {})).await;
         match out {
             Ok(Ok(item)) => {
-                res.ids.push(item.id.clone());
-                core.emit_state();
+                res.ids.push(item.id);
+                // Keep long imports visible without sending a growing library for every file.
+                pending = true;
+                if last.elapsed().as_millis() >= 200 {
+                    core.emit_state();
+                    last = Instant::now();
+                    pending = false;
+                }
             }
             Ok(Err(e)) => res.errors.push(e.to_string()),
             Err(e) => res.errors.push(e.to_string()),
         }
+    }
+    if pending {
+        core.emit_state();
     }
     if !res.errors.is_empty() {
         log(format!("import errors: {:?}", res.errors));
@@ -96,26 +108,11 @@ pub fn save_thumb(
     };
     let jpeg = decode(&data)?;
     let poster = poster.as_deref().map(decode).transpose()?;
-    let mut lib = core.library.lock().unwrap();
-    let dir = lib.dir(&id);
-    if !dir.is_dir() {
-        return Err("not in the library".into());
-    }
-    std::fs::write(dir.join("thumb.jpg"), jpeg).map_err(|e| e.to_string())?;
-    if let Some(poster) = poster {
-        std::fs::write(dir.join("poster.jpg"), poster).map_err(|e| e.to_string())?;
-    }
-    if let Some(item) = lib.items.get_mut(&id) {
-        if item.width.is_none() && width.is_some() {
-            item.width = width;
-            item.height = height;
-            let item = item.clone();
-            let _ = lib.save_meta(&item);
-        }
-    }
-    drop(lib);
-    core.emit_state();
-    Ok(())
+    // Only the library window generates previews. It applies this one change on success
+    // instead of receiving a full copy of every item for each thumbnail.
+    core.library.lock().unwrap()
+        .save_thumb(&id, &jpeg, poster.as_deref(), width, height)
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -127,9 +124,8 @@ pub fn rename_item(core: State<'_, Core>, id: String, name: String) -> Result<()
     {
         let mut lib = core.library.lock().unwrap();
         if let Some(item) = lib.items.get_mut(&id) {
-            item.name = name.clone();
-            let item = item.clone();
-            lib.save_meta(&item).map_err(|e| e.to_string())?;
+            item.name = name;
+            library::write_meta(&core.root.join(&id), item).map_err(|e| e.to_string())?;
         }
     }
     core.emit_state();
@@ -143,6 +139,7 @@ pub fn delete_items(core: State<'_, Core>, ids: Vec<String>) {
     if ids.is_empty() {
         return;
     }
+    let ids: HashSet<_> = ids.into_iter().collect();
     core.update_config(|c| {
         c.assignments.retain(|_, v| !ids.contains(v));
         c.span.take_if(|v| ids.contains(v));
@@ -312,23 +309,49 @@ pub fn update_settings(app: AppHandle, core: State<'_, Core>, patch: SettingsPat
     }
 }
 
+fn edit_pool(pool: &mut Vec<String>, ids: Vec<String>, on: bool) {
+    if ids.len() == 1 {
+        let id = ids.into_iter().next().unwrap();
+        if !on {
+            pool.retain(|v| *v != id);
+        } else if !pool.contains(&id) {
+            pool.push(id);
+        }
+    } else if on {
+        // Dedupe against the existing list and earlier picks without changing either order.
+        let mut known: HashSet<&str> = pool.iter().map(String::as_str).collect();
+        let add: Vec<_> = ids.iter().filter(|id| known.insert(id.as_str())).cloned().collect();
+        pool.extend(add);
+    } else {
+        let remove: HashSet<_> = ids.into_iter().collect();
+        pool.retain(|id| !remove.contains(id));
+    }
+}
+
+#[test]
+fn bulk_rotation_edits_preserve_order_and_ignore_duplicates() {
+    let mut list = vec!["first".to_string(), "second".to_string()];
+    edit_pool(&mut list, ["third", "second", "fourth", "third"].map(String::from).to_vec(), true);
+    assert_eq!(list, ["first", "second", "third", "fourth"]);
+    edit_pool(&mut list, ["fourth", "first", "missing"].map(String::from).to_vec(), false);
+    edit_pool(&mut list, vec!["second".into()], true);
+    edit_pool(&mut list, vec!["third".into()], false);
+    assert_eq!(list, ["second"]);
+    let batch: Vec<_> = (0..10_000).map(|i| format!("{i:016x}")).collect();
+    edit_pool(&mut list, batch.clone(), true);
+    edit_pool(&mut list, batch.clone(), true);
+    assert_eq!(list[1..], batch);
+    edit_pool(&mut list, batch, false);
+    assert_eq!(list, ["second"]);
+}
+
 /// Adds items to (or takes them off) the rotation list, keeping the order they were marked in.
 #[tauri::command]
 pub fn set_in_rotation(core: State<'_, Core>, ids: Vec<String>, on: bool) -> Result<(), String> {
     if !ids.iter().all(|id| common::valid_id(id)) {
         return Err("bad id".into());
     }
-    core.update_config(|c| {
-        if on {
-            for id in ids {
-                if !c.rotation.pool.contains(&id) {
-                    c.rotation.pool.push(id);
-                }
-            }
-        } else {
-            c.rotation.pool.retain(|x| !ids.contains(x));
-        }
-    });
+    core.update_config(|c| edit_pool(&mut c.rotation.pool, ids, on));
     Ok(())
 }
 
@@ -340,16 +363,7 @@ pub fn set_in_display_rotation(core: State<'_, Core>, ids: Vec<String>, display:
         return Err("bad id".into());
     }
     core.update_config(|c| {
-        let list = c.rotation.display_pools.entry(display.clone()).or_default();
-        if on {
-            for id in ids {
-                if !list.contains(&id) {
-                    list.push(id);
-                }
-            }
-        } else {
-            list.retain(|x| !ids.contains(x));
-        }
+        edit_pool(c.rotation.display_pools.entry(display).or_default(), ids, on);
         c.rotation.display_pools.retain(|_, list| !list.is_empty());
     });
     Ok(())
@@ -446,15 +460,15 @@ pub struct ItemProperties {
 
 #[tauri::command]
 pub fn item_properties(core: State<'_, Core>, id: String) -> Result<Option<ItemProperties>, String> {
-    let (dir, item) = {
+    let (project, values) = {
         let lib = core.library.lock().unwrap();
-        let item = lib.items.get(&id).cloned().ok_or("not in the library")?;
-        (lib.dir(&id), item)
-    };
-    let project = match item.kind {
-        common::Kind::Scene => dir.join(crate::scene::DIR).join("project.json"),
-        common::Kind::Web => dir.join("web").join("project.json"),
-        _ => return Ok(None),
+        let item = lib.items.get(&id).ok_or("not in the library")?;
+        let folder = match item.kind {
+            common::Kind::Scene => crate::scene::DIR,
+            common::Kind::Web => "web",
+            _ => return Ok(None),
+        };
+        (lib.dir(&id).join(folder).join("project.json"), item.properties.clone())
     };
     let Ok(bytes) = std::fs::read(&project) else { return Ok(None) };
     // Windows editors leave a byte order mark, which serde refuses.
@@ -465,7 +479,7 @@ pub fn item_properties(core: State<'_, Core>, id: String) -> Result<Option<ItemP
     if !properties.is_object() || properties.as_object().is_some_and(|o| o.is_empty()) {
         return Ok(None);
     }
-    Ok(Some(ItemProperties { properties, localization: general["localization"].clone(), values: item.properties }))
+    Ok(Some(ItemProperties { properties, localization: general["localization"].clone(), values }))
 }
 
 /// Sets some of a wallpaper's own properties; a null value goes back to the wallpaper's default,
@@ -490,8 +504,7 @@ pub fn set_item_properties(
                 item.properties.insert(k, v);
             }
         }
-        let item = item.clone();
-        lib.save_meta(&item).map_err(|e| e.to_string())?;
+        library::write_meta(&core.root.join(&id), item).map_err(|e| e.to_string())?;
     }
     core.poke();
     core.emit_state();
@@ -559,13 +572,16 @@ pub fn player_stats(core: State<'_, Core>, id: String, ms: f64, fps: f64, droppe
     let scene_fps = core.config.lock().unwrap().scene_fps;
     let changed = {
         let mut lib = core.library.lock().unwrap();
-        let Some(item) = lib.items.get_mut(&id) else { return Ok(()) };
+        let Some(item) = lib.items.get(&id) else { return Ok(()) };
         let cost = common::Cost::rate(item.kind, ms, fps.min(1000.0), dropped.min(1.0), scene_fps);
+        if item.cost.as_ref() == Some(&cost) {
+            return Ok(());
+        }
         let changed = item.cost.as_ref().map(|c| c.level) != Some(cost.level);
+        let item = lib.items.get_mut(&id).unwrap();
         item.cost = Some(cost);
         if changed {
-            let item = item.clone();
-            let _ = lib.save_meta(&item);
+            let _ = library::write_meta(&core.root.join(&id), item);
         }
         changed
     };

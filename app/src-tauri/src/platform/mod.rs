@@ -10,7 +10,7 @@
 //! - `desktop_pressed`: whether the left button is down with the desktop itself under the cursor
 //! - `after_close`: repaint the desktop after a player window closes
 //! - `steam_dir`: where Steam is installed
-//! - `local_minutes`: the local time of day, for the schedule
+//! - `local_minutes`: wall-clock minutes including the local calendar date, for the schedule
 //! - `running_exes`: the file names of running programs, for the app rules
 //! - `on_battery`, `low_power`, `locked`, `cleanup`
 
@@ -23,3 +23,22 @@ pub use self::windows::*;
 mod other;
 #[cfg(not(windows))]
 pub use other::*;
+
+/// Consecutive Gregorian day numbers, so yesterday is always today minus one, even across DST.
+#[cfg(any(windows, test))]
+fn calendar_day(year: u16, month: u16, day: u16) -> i64 {
+    const BEFORE_MONTH: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let y = i64::from(year) - 1;
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    365 * y + y / 4 - y / 100 + y / 400 + BEFORE_MONTH[usize::from(month - 1)]
+        + i64::from(month > 2 && leap) + i64::from(day)
+}
+
+#[test]
+fn calendar_days_are_consecutive() {
+    assert_eq!(calendar_day(2027, 1, 1), calendar_day(2026, 12, 31) + 1);
+    assert_eq!(calendar_day(2026, 3, 1), calendar_day(2026, 2, 28) + 1);
+    assert_eq!(calendar_day(2028, 3, 1), calendar_day(2028, 2, 29) + 1);
+    assert_eq!(calendar_day(2000, 3, 1), calendar_day(2000, 2, 28) + 2);
+    assert_eq!(calendar_day(2100, 3, 1), calendar_day(2100, 2, 28) + 1);
+}

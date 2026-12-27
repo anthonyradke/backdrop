@@ -3,11 +3,10 @@
 //! renderer (`app/ui/scene/`) does the rest. Stock shaders and effects aren't part of a wallpaper;
 //! the renderer reads them from Wallpaper Engine's own install through `we-assets/` on `media://`.
 
-use crate::common::{self, Item, Kind};
+use crate::common::{self, safe_path, Item, Kind};
+use crate::library::Imported;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::io;
-use crate::common::safe_path;
 use std::path::{Path, PathBuf};
 
 /// Where the unpacked wallpaper lives inside its library folder.
@@ -75,34 +74,37 @@ pub fn unpack(pkg: &Path, dest: &Path) -> io::Result<()> {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
-struct Project {
+pub struct Project {
     title: String,
     #[serde(rename = "type")]
     kind: String,
     preview: String,
 }
 
-fn project(dir: &Path) -> Option<Project> {
+/// A scene project in the given wallpaper folder, if any.
+pub fn project(dir: &Path) -> Option<Project> {
     let bytes = std::fs::read(dir.join("project.json")).ok()?;
     // Windows editors leave a byte order mark, which serde refuses.
     let text = String::from_utf8_lossy(&bytes);
-    serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()
-}
-
-/// Whether a folder is a scene wallpaper.
-pub fn is_scene(dir: &Path) -> bool {
-    dir.is_dir() && project(dir).is_some_and(|p| p.kind.eq_ignore_ascii_case("scene"))
+    let project: Project = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    project.kind.eq_ignore_ascii_case("scene").then_some(project)
 }
 
 fn copy_tree(from: &Path, to: &Path) -> io::Result<u64> {
     std::fs::create_dir_all(to)?;
     let mut size = 0;
     for e in std::fs::read_dir(from)?.flatten() {
-        let (src, dst) = (e.path(), to.join(e.file_name()));
-        if e.file_name() == PKG {
+        let name = e.file_name();
+        if name == PKG {
             continue;
         }
-        if src.is_dir() {
+        let (src, dst) = (e.path(), to.join(name));
+        // Windows already returned each entry's type with the directory listing.
+        let folder = match e.file_type() {
+            Ok(t) if !t.is_symlink() => t.is_dir(),
+            _ => src.is_dir(),
+        };
+        if folder {
             size += copy_tree(&src, &dst)?;
         } else {
             size += std::fs::copy(&src, &dst)?;
@@ -113,38 +115,49 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<u64> {
 
 fn folder_size(dir: &Path) -> u64 {
     let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
-    rd.flatten().map(|e| if e.path().is_dir() { folder_size(&e.path()) } else { e.metadata().map_or(0, |m| m.len()) }).sum()
+    rd.flatten().map(|e| {
+        e.metadata().map_or(0, |m| if m.is_dir() { folder_size(&e.path()) } else { m.len() })
+    }).sum()
 }
 
 /// Copies a scene wallpaper into the library, unpacking its package over the loose files.
 /// Blocking; the caller adds the result to the map.
-pub fn import(root: &Path, src: &Path, existing: &HashMap<String, Item>) -> io::Result<Item> {
-    let meta = project(src).ok_or_else(|| invalid("no project.json"))?;
+pub fn import(
+    root: &Path,
+    src: &Path,
+    meta: Project,
+    existing: impl FnOnce(&str) -> Option<Item>,
+) -> io::Result<Imported> {
     let pkg = src.join(PKG);
+    let packaged = pkg.is_file();
     // Loose files are hashed together, so two scenes that share a project.json stay apart.
-    let id = if pkg.is_file() { common::hash_file(&pkg)? } else { common::hash_dir(src)? };
-    if let Some(item) = existing.get(&id) {
-        return Ok(item.clone());
+    let id = if packaged { common::hash_file(&pkg)? } else { common::hash_dir(src)? };
+    if let Some(item) = existing(&id) {
+        return Ok(Imported::Existing(item));
     }
     let dir = root.join(&id);
     let _ = std::fs::remove_dir_all(&dir);
     let out = dir.join(DIR);
     let result = (|| {
-        copy_tree(src, &out)?;
-        if pkg.is_file() {
+        let copied = copy_tree(src, &out)?;
+        let size = if packaged {
             unpack(&pkg, &out)?;
-        }
+            // The package can replace loose files, so count only the final contents.
+            folder_size(&out)
+        } else {
+            copied
+        };
         if !out.join("project.json").is_file() {
             return Err(invalid("no project.json"));
         }
         let preview = safe_path(&meta.preview).filter(|p| out.join(p).is_file()).map(|p| format!("{DIR}/{}", p.to_string_lossy().replace('\\', "/")));
         let name = src.file_name().and_then(|n| n.to_str()).unwrap_or("Scene").to_string();
         let item = Item {
-            id: id.clone(),
+            id,
             name: if meta.title.trim().is_empty() { name } else { meta.title.trim().to_string() },
             kind: Kind::Scene,
             file: format!("{DIR}/project.json"),
-            size: folder_size(&out),
+            size,
             width: None,
             height: None,
             codec: None,
@@ -156,7 +169,7 @@ pub fn import(root: &Path, src: &Path, existing: &HashMap<String, Item>) -> io::
             ..Default::default()
         };
         crate::library::write_meta(&dir, &item)?;
-        Ok(item)
+        Ok(Imported::New(item))
     })();
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&dir);
@@ -175,6 +188,8 @@ pub fn stock_dir() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::{self, Library};
+    use std::sync::Mutex;
 
     fn pkg(files: &[(&str, &[u8])], version: &str) -> Vec<u8> {
         fn string(out: &mut Vec<u8>, s: &str) {
@@ -245,27 +260,47 @@ mod tests {
     }
 
     #[test]
+    fn imports_a_loose_scene_with_nested_files() {
+        let tmp = temp("loose");
+        let src = tmp.join("forest");
+        std::fs::create_dir_all(src.join("textures")).unwrap();
+        let project = br#"{"type":"scene","preview":"textures/preview.jpg"}"#;
+        std::fs::write(src.join("project.json"), project).unwrap();
+        std::fs::write(src.join("scene.json"), b"{}").unwrap();
+        std::fs::write(src.join("textures/preview.jpg"), b"jpg").unwrap();
+        let root = tmp.join("lib");
+        let lib = Mutex::new(Library::open(root.clone()));
+        let item = library::import(&lib, &src).unwrap();
+        assert_eq!(item.name, "forest");
+        assert_eq!(item.preview.as_deref(), Some("scene/textures/preview.jpg"));
+        assert_eq!(item.size, project.len() as u64 + 2 + 3);
+        assert_eq!(item.id, common::hash_dir(&src).unwrap());
+        std::fs::remove_dir_all(tmp).unwrap();
+    }
+
+    #[test]
     fn imports_a_workshop_folder() {
         let tmp = temp("import");
         let src = tmp.join("1234");
         std::fs::create_dir_all(&src).unwrap();
         std::fs::write(src.join("project.json"), "\u{feff}{\"title\":\" Rain \",\"type\":\"Scene\",\"file\":\"scene.json\",\"preview\":\"preview.gif\"}").unwrap();
         std::fs::write(src.join("preview.gif"), b"GIF").unwrap();
+        std::fs::write(src.join("scene.json"), b"replaced by the package").unwrap();
         std::fs::write(src.join(PKG), pkg(&[("scene.json", b"{}")], "PKGV0023")).unwrap();
-        assert!(is_scene(&src));
+        assert!(project(&src).is_some());
 
         let root = tmp.join("lib");
-        std::fs::create_dir_all(&root).unwrap();
-        let item = import(&root, &src, &HashMap::new()).unwrap();
+        let lib = Mutex::new(Library::open(root.clone()));
+        let item = library::import(&lib, &src).unwrap();
         assert_eq!((item.kind, item.name.as_str()), (Kind::Scene, "Rain"));
         assert_eq!(item.preview.as_deref(), Some("scene/preview.gif"));
+        assert_eq!(item.size, std::fs::metadata(src.join("project.json")).unwrap().len() + 3 + 2);
         assert!(root.join(&item.id).join("scene/scene.json").is_file());
         assert!(!root.join(&item.id).join("scene").join(PKG).exists());
-        assert_eq!(crate::library::Library::player_src(&item), format!("{}/scene/", item.id));
-        let lib = crate::library::Library::open(root.clone());
-        assert!(lib.items.contains_key(&item.id));
+        assert_eq!(Library::player_src(&item), format!("{}/scene/", item.id));
+        assert!(Library::open(root).items.contains_key(&item.id));
         // Importing it again finds the same item.
-        let again = crate::library::import(&root, &src, &lib.items).unwrap();
+        let again = library::import(&lib, &src).unwrap();
         assert_eq!(again.id, item.id);
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -10,7 +10,9 @@ const $ = (s) => document.querySelector(s);
 
 const S = {
   tab: "library",
-  filter: "all", // all | rotation
+  filter: "all",
+  cost: "all",
+  sort: "newest",
   query: "",
   sel: null, // selected item id (the library's sidebar falls back to what's showing)
   preview: null, // item id whose video plays in the sidebar
@@ -30,7 +32,8 @@ const S = {
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmtSize = (b) => (b >= 1e9 ? (b / 1e9).toFixed(1) + " GB" : b >= 1e6 ? (b / 1e6).toFixed(1) + " MB" : Math.max(1, Math.round(b / 1e3)) + " KB");
-const fmtDate = (s) => new Date(s * 1000).toLocaleDateString(LANG === "zh-Hans" ? "zh-CN" : LANG, { year: "numeric", month: "short", day: "numeric" });
+let dateFormat;
+const fmtDate = (s) => (dateFormat ??= new Intl.DateTimeFormat(LANG, { year: "numeric", month: "short", day: "numeric" })).format(s * 1000);
 const mediaUrl = (path) => MEDIA + path.split("/").map(encodeURIComponent).join("/");
 // Video goes through the loopback server once media:// has failed to play one (see loopback.rs).
 const videoUrl = (path) =>
@@ -123,10 +126,15 @@ function patchChildren(parent, next) {
     else if (!sameNode(o, n)) parent.replaceChild(n, o);
     else if (o.nodeType !== 1) {
       if (o.nodeValue !== n.nodeValue) o.nodeValue = n.nodeValue;
-    } else {
+    } else if (!o.hasAttribute("data-library-grid")) {
       patchAttrs(o, n);
-      // Media elements keep playing; don't rebuild their insides.
-      if (o.tagName !== "VIDEO") patchChildren(o, n);
+      // Media elements keep playing. A select's live choice can differ from its default
+      // after keyboard interaction, so sync the value when a filter is cleared.
+      if (o.tagName === "SELECT") {
+        const value = n.value;
+        patchChildren(o, n);
+        if (o.value !== value) o.value = value;
+      } else if (o.tagName !== "VIDEO") patchChildren(o, n);
     }
   });
   for (let i = news.length; i < olds.length; i++) olds[i].remove();
@@ -142,15 +150,16 @@ function patchAttrs(o, n) {
 
 // ---------- data ----------
 
-function entries() {
-  return [...(S.state?.items ?? [])].sort((a, b) => b.added - a.added || a.name.localeCompare(b.name));
+let libraryIndex, libraryGrid;
+function library() {
+  if (libraryIndex?.state !== S.state) libraryIndex = new LibraryIndex(S.state);
+  return libraryIndex;
 }
-
-const pool = () => S.state?.config.rotation.pool ?? [];
+const entries = () => library().newest;
 const displayPool = (key) => S.state?.config.rotation.displayPools?.[key] ?? [];
 // Each display's own rotation list only matters with a different wallpaper on each display.
 const perDisplayLists = () => S.state.displays.length > 1 && S.state.config.rotation.perDisplay && !spanned();
-const inRotation = (id) => pool().includes(id);
+const inRotation = (id) => library().rotation.has(id);
 const spanned = () => S.state?.config.span ?? null;
 
 function thumbUrl(e) {
@@ -158,66 +167,92 @@ function thumbUrl(e) {
 }
 
 function liveOn(id) {
-  return (S.state?.displays ?? []).filter((d) => d.item === id);
+  return library().live.get(id) ?? [];
 }
 
 // ---------- thumbnails ----------
 // Thumbnails come from a frame the webview decodes here, so there's no ffmpeg to ship. The same
 // frame becomes poster.jpg, the 1280px still the library's sidebar shows instead of the full media.
 
-const thumbQueue = new Set();
-let thumbBusy = false;
+const thumbQueue = new Set(), thumbFailed = new Set();
+let thumbBusy = null;
 
 function queueThumbs() {
-  for (const it of S.state?.items ?? []) if (!it.poster && (it.kind !== "web") && (it.kind !== "scene" || it.preview) && !thumbQueue.has(it.id) && !thumbFailed.has(it.id)) thumbQueue.add(it.id);
+  thumbQueue.clear();
+  for (const id of thumbFailed) if (!library().byId.has(id)) thumbFailed.delete(id);
+  for (const it of S.state.items) {
+    if (it.poster || it.kind === "web" || (it.kind === "scene" && !it.preview)) continue;
+    if (it.id !== thumbBusy && !thumbFailed.has(it.id)) thumbQueue.add(it.id);
+  }
   pumpThumbs();
 }
-const thumbFailed = new Set();
 
 async function pumpThumbs() {
   if (thumbBusy) return;
-  const id = thumbQueue.values().next().value;
-  if (!id) return;
-  thumbQueue.delete(id);
-  const it = S.state.items.find((i) => i.id === id);
-  if (!it || it.poster) return pumpThumbs();
-  thumbBusy = true;
-  try {
-    const src = (it.kind === "video" ? videoUrl : mediaUrl)(`${it.id}/${it.kind === "scene" ? it.preview : it.file}`);
-    const { data, poster, width, height } = await grabFrame(src, it.kind === "scene" ? "image" : it.kind).catch((e) => {
-      // One retry over loopback if media:// can't decode video here.
-      if (it.kind === "video" && mediaVideoFailed()) return grabFrame(videoUrl(`${it.id}/${it.file}`), it.kind);
-      throw e;
-    });
-    // A scene's picture is only a preview of it, so its size says nothing about the wallpaper.
-    const known = it.kind === "scene" ? {} : { width, height };
-    await invoke("save_thumb", { id, data, poster, ...known });
-    S.thumbVer[id] = Date.now();
-  } catch (e) {
-    console.warn("thumbnail failed", id, e);
-    thumbFailed.add(id);
+  for (const id of thumbQueue) {
+    thumbQueue.delete(id);
+    const it = library().byId.get(id);
+    if (!it || it.poster) continue;
+    thumbBusy = id;
+    try {
+      const src = (it.kind === "video" ? videoUrl : mediaUrl)(`${id}/${it.kind === "scene" ? it.preview : it.file}`);
+      const { data, poster, width, height } = await grabFrame(src, it.kind === "scene" ? "image" : it.kind).catch((e) => {
+        if (it.kind === "video" && mediaVideoFailed()) return grabFrame(videoUrl(`${id}/${it.file}`), it.kind);
+        throw e;
+      });
+      if (!library().byId.has(id)) continue;
+      // A scene's picture is only a preview of it, so its size says nothing about the wallpaper.
+      const known = it.kind === "scene" ? {} : { width, height };
+      await invoke("save_thumb", { id, data, poster, ...known });
+      if (!library().previewSaved(id, known.width, known.height)) continue;
+      S.thumbVer[id] = Date.now();
+      const visible = libraryGrid?.grid.querySelector(`[data-id="${id}"]`);
+      if (visible) libraryGrid.draw(true);
+      if ((S.tab === "library" && (S.query || S.sort === "pixels" || S.picking || heroItem()?.id === id))
+        || (S.tab === "displays" && liveOn(id).length)) render();
+    } catch (e) {
+      console.warn("thumbnail failed", id, e);
+      if (library().byId.has(id)) thumbFailed.add(id);
+    } finally {
+      thumbBusy = null;
+    }
   }
-  thumbBusy = false;
-  pumpThumbs();
 }
 
 function grabFrame(src, kind) {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => { cleanup(); reject("timeout"); }, 15000);
     let el;
-    const cleanup = () => { clearTimeout(timer); if (el?.tagName === "VIDEO") { el.removeAttribute("src"); el.load(); } };
+    const cleanup = () => {
+      clearTimeout(timer);
+      el.onloadedmetadata = el.onseeked = el.onload = el.onerror = null;
+      if (el.tagName === "VIDEO") { el.removeAttribute("src"); el.load(); }
+    };
     const jpeg = (w, h, W) => {
       const c = document.createElement("canvas");
-      c.width = W; c.height = Math.round((W * h) / w) || Math.round((W * 9) / 16);
+      const scale = Math.min(1, W / w, (2 * W) / h);
+      c.width = Math.max(1, Math.round(w * scale));
+      c.height = Math.max(1, Math.round(h * scale));
       c.getContext("2d").drawImage(el, 0, 0, c.width, c.height);
-      return c.toDataURL("image/jpeg", 0.82);
+      return new Promise((resolve, reject) => {
+        c.toBlob((blob) => {
+          if (!blob) return reject("no JPEG");
+          const reader = new FileReader();
+          reader.onload = () => resolve(reader.result);
+          reader.onerror = () => reject(reader.error);
+          reader.readAsDataURL(blob);
+        }, "image/jpeg", 0.82);
+      });
     };
     const draw = (w, h) => {
       // A codec the webview can't decode still "seeks", just with no picture; don't save a black frame.
       if (!w || !h) { cleanup(); return reject("no picture"); }
-      const data = jpeg(w, h, 480), poster = jpeg(w, h, Math.min(1280, w || 1280));
-      cleanup();
-      resolve({ data, poster, width: w, height: h });
+      try {
+        const small = jpeg(w, h, 480);
+        const large = w <= 480 && h <= 960 ? small : jpeg(w, h, 1280);
+        resolve(Promise.all([small, large]).then(([data, poster]) => ({ data, poster, width: w, height: h })));
+      } catch (e) { reject(e); }
+      finally { cleanup(); }
     };
     if (kind === "video") {
       el = document.createElement("video");
@@ -243,7 +278,7 @@ function grabFrame(src, kind) {
 async function importResult(r) {
   if (!r) return;
   if (r.ids.length) {
-    S.sel = r.ids[r.ids.length - 1];
+    showLibraryItem(r.ids[r.ids.length - 1]);
     toast(r.ids.length === 1 ? tr("Added to your library") : tr("Added {n} wallpapers", { n: r.ids.length }));
   }
   if (r.errors.length) toast(r.errors.join(" · "), true);
@@ -266,9 +301,9 @@ const actions = {
       return;
     }
     S.upd = { ...u, checking: true };
-    render();
+    renderUpdate();
     S.upd = await invoke("check_update");
-    render();
+    renderUpdate();
     if (S.upd.available) toast(tr("Backdrop {v} is available", { v: S.upd.available }));
     else if (S.upd.error) toast(tr("Couldn't check for updates: {e}", { e: S.upd.error }), true);
     else toast(tr("Backdrop is up to date"));
@@ -314,12 +349,12 @@ const actions = {
     render();
   },
   wsUnhide: () => call("workshop_unhide_all", {}, tr("Hidden wallpapers will show again")),
-  wsShow: (el) => { S.ws.open = false; S.tab = "library"; S.filter = "all"; S.query = ""; S.sel = el.dataset.item; S.preview = null; leavePicking(); render(); },
-  filter: (el) => { S.filter = el.dataset.v; prunePicks(); render(); },
+  wsShow: (el) => { S.ws.open = false; showLibraryItem(el.dataset.item); },
+  filter: (el) => changeLibrary({ filter: el.dataset.v }),
+  clearFilters: () => changeLibrary({ filter: "all", cost: "all", query: "" }),
   showItem: (el) => {
-    S.tab = el.dataset.item ? "library" : "displays";
-    if (el.dataset.item) { S.sel = el.dataset.item; S.filter = "all"; S.query = ""; S.preview = null; leavePicking(); }
-    render();
+    if (el.dataset.item) showLibraryItem(el.dataset.item);
+    else { S.tab = "displays"; render(); }
   },
   pick: async (el) => importResult(await call("pick_files", { folder: el.dataset.folder === "1" })),
   select: (el, ev) => {
@@ -343,7 +378,7 @@ const actions = {
     render();
   },
   propBool: (el) => {
-    const it = S.state.items.find((i) => i.id === el.dataset.id);
+    const it = library().byId.get(el.dataset.id);
     const d = S.props[el.dataset.id];
     const v = it?.properties?.[el.dataset.k] ?? d?.properties?.[el.dataset.k]?.value;
     return setProp(el.dataset.id, el.dataset.k, !(v === true || v === "true" || v === 1));
@@ -379,7 +414,7 @@ const actions = {
   schedRemove: (el) => saveSchedule(schedule().filter((_, i) => i !== Number(el.dataset.i))),
   next: () => call("next_wallpaper"),
   remove: async (el) => {
-    const e = entries().find((x) => x.id === el.dataset.id);
+    const e = library().byId.get(el.dataset.id);
     if (!e || !confirm(tr('Remove "{name}" from your library? The file is deleted from the library folder.', { name: e.name }))) return;
     await call("delete_items", { ids: [e.id] });
     if (S.sel === e.id) S.sel = null;
@@ -389,6 +424,7 @@ const actions = {
   fit: (el) => setting({ fit: el.dataset.v }),
   muted: (el) => setting({ muted: on(el) }),
   speed: (el) => setting({ speed: Number(el.dataset.v) }),
+  sceneFps: (el) => setting({ sceneFps: Number(el.dataset.v) }),
   shadeBar: (el) => setting({ shadeBar: on(el) }),
   stillFrame: (el) => setting({ stillFrame: on(el) }),
   pauseCovered: (el) => setting({ pauseCovered: on(el) }),
@@ -455,6 +491,9 @@ document.addEventListener("change", (ev) => {
   }
   if (ev.target.id === "ws-genre") { S.ws.genre = ev.target.value; wsLoad(); }
   if (ev.target.id === "ws-sort") { S.ws.sort = ev.target.value; wsLoad(); }
+  if (ev.target.id === "library-filter") changeLibrary({ filter: ev.target.value });
+  if (ev.target.id === "library-cost") changeLibrary({ cost: ev.target.value });
+  if (ev.target.id === "library-sort") changeLibrary({ sort: ev.target.value });
 });
 
 document.addEventListener("input", (ev) => {
@@ -463,7 +502,7 @@ document.addEventListener("input", (ev) => {
     const out = ev.target.nextElementSibling;
     if (out) out.textContent = Number(ev.target.value).toFixed((ev.target.step.split(".")[1] || "").length);
   }
-  if (ev.target.id === "search") { S.query = ev.target.value; prunePicks(); render(); }
+  if (ev.target.id === "search") changeLibrary({ query: ev.target.value });
   // Kept as typed until Enter, so a re-render (a download's progress, say) doesn't wipe it.
   if (ev.target.id === "ws-search") S.ws.draft = ev.target.value;
   if (ev.target.id === "volume") {
@@ -488,10 +527,17 @@ document.addEventListener("keydown", (ev) => {
   } else if (ev.key === "Escape" && S.tab === "workshop" && S.ws.open) {
     S.ws.open = false;
     render();
+  } else if (S.tab === "library" && (ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "f" && $("#search")) {
+    ev.preventDefault();
+    $("#search").select();
   } else if (ev.target.id === "search" && ev.key === "Escape" && S.picking) {
+    ev.preventDefault();
     leavePicking();
     render();
-  } else if (S.tab === "library" && !ev.target.closest?.("input")) {
+  } else if (ev.target.id === "search" && ev.key === "Enter" && !ev.isComposing) {
+    libraryGrid?.reveal(0, true);
+  } else if (S.tab === "library" && !ev.target.closest?.("input,select,textarea")) {
+    if (libraryGrid?.grid.contains(ev.target) && navigateLibrary(ev)) return;
     if (ev.key === "Escape" && S.picking) { leavePicking(); render(); }
     else if (ev.key === "Escape" && S.sel) { S.sel = null; S.preview = null; render(); }
     else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "a") { ev.preventDefault(); actions.pickAll(); }
@@ -504,7 +550,7 @@ document.addEventListener("focusout", async (ev) => {
   if (!el.classList?.contains("name-in")) return;
   const name = el.value.trim();
   if (!name || name === el.dataset.orig) { el.value = el.dataset.orig; return; }
-  const e = entries().find((x) => x.id === el.dataset.id);
+  const e = library().byId.get(el.dataset.id);
   if (!e) return;
   try {
     await invoke("rename_item", { id: e.id, name });
@@ -539,7 +585,7 @@ function renderNav() {
   morph($("#tabs"), tabs.map(([k, t, icon]) => `<button class="nav-tab press ${S.tab === k ? "on" : ""}" data-act="tab" data-tab="${k}" aria-label="${esc(t)}">${icon}<span>${t}</span>${counts[k] ? `<span class="n tnum">${counts[k]}</span>` : ""}</button>`).join(""));
 
   const ds = S.state.displays;
-  const byId = new Map(S.state.items.map((e) => [e.id, e]));
+  const { byId } = library();
   $("#screens-label").textContent = ds.length ? (spanned() ? tr("Spanning all displays") : ds.length > 1 ? tr("Displays") : tr("Now showing")) : "";
   morph($("#screens"), ds.map((d) => {
     const e = d.item && byId.get(d.item);
@@ -574,6 +620,8 @@ function renderUpdate() {
   const el = $("#upd"), u = S.upd;
   if (!u) { el.hidden = true; return; }
   el.hidden = false;
+  const settings = $("#settings-update");
+  if (settings) morph(settings, updateControls(u));
   let cls = "", title, html = ICON.update;
   if (u.progress != null) {
     cls = "busy";
@@ -608,36 +656,56 @@ function placeholder(e, key = "") {
 // ---------- library ----------
 
 const posterUrl = (e) => (e.poster ? mediaUrl(`${e.id}/poster.jpg`) + `?v=${S.thumbVer[e.id] ?? 0}` : thumbUrl(e));
-// What the sidebar shows: the pick, else what the main display is showing, else the newest.
+// Keep the inspector and its Delete shortcut within the current search results.
 function heroItem() {
-  const all = entries();
+  const list = S.tab === "library" ? shownEntries() : entries();
   const live = (S.state.displays.find((d) => d.primary && d.item) ?? S.state.displays.find((d) => d.item))?.item;
-  return all.find((e) => e.id === S.sel) ?? all.find((e) => e.id === live) ?? all[0] ?? null;
+  const find = (id) => {
+    const e = library().byId.get(id);
+    return e && (list === entries() || list.includes(e)) ? e : null;
+  };
+  return find(S.sel) ?? find(live) ?? list[0] ?? null;
 }
 
-const FILTERS = {
-  all: [() => true, "All"],
-  live: [(e) => liveOn(e.id).length > 0, "Live"],
-  rotation: [(e) => inRotation(e.id), "Rotation"],
-  video: [(e) => e.kind === "video", "Videos"],
-  scene: [(e) => e.kind === "scene", "Scenes"],
-  image: [(e) => e.kind === "image", "Images"],
-  web: [(e) => e.kind === "web", "HTML"],
-};
+const shownEntries = () => library().results(S);
 
-// What the grid shows with the current filter and search, in grid order.
-function shownEntries() {
-  const q = S.query.trim().toLowerCase();
-  const match = FILTERS[S.filter] ?? FILTERS.all;
-  return entries().filter((e) => match[0](e) && (!q || e.name.toLowerCase().includes(q)));
+function changeLibrary(patch) {
+  Object.assign(S, patch);
+  S.anchor = null;
+  S.preview = null;
+  prunePicks();
+  render(true);
+}
+
+function showLibraryItem(id) {
+  leavePicking();
+  S.tab = "library";
+  S.sel = id;
+  changeLibrary({ filter: "all", cost: "all", query: "" });
+  libraryGrid?.reveal(shownEntries().indexOf(library().byId.get(id)));
+}
+
+function navigateLibrary(ev) {
+  const { start, columns, height, stride, items, grid } = libraryGrid;
+  const index = start + Array.prototype.indexOf.call(grid.children, ev.target.closest(".tile"));
+  const page = Math.max(1, Math.floor(height / stride)) * columns;
+  const next = {
+    ArrowLeft: index - 1, ArrowRight: index + 1, ArrowUp: index - columns, ArrowDown: index + columns,
+    PageDown: index + page, PageUp: index - page, Home: 0, End: items.length - 1,
+  }[ev.key];
+  if (next == null) return false;
+  ev.preventDefault();
+  libraryGrid.reveal(Math.max(0, Math.min(next, items.length - 1)), true);
+  return true;
 }
 
 // ---------- selecting many ----------
 
-const pickedIds = () => entries().map((e) => e.id).filter((id) => S.picked.has(id));
+const pickedIds = () => shownEntries().filter((e) => S.picked.has(e.id)).map((e) => e.id);
 function leavePicking() {
   S.picking = false;
   S.picked.clear();
+  S.anchor = null;
 }
 // Ticks stay on what's shown: a filter or search that hides a ticked wallpaper unticks it, so
 // Delete never takes wallpapers the grid isn't showing.
@@ -882,28 +950,27 @@ function setProp(id, key, value) {
 
 // The inspector in select mode: what's ticked, and what can be done to all of it at once.
 function pickSideHtml() {
-  const byId = new Map(entries().map((e) => [e.id, e]));
-  const ids = pickedIds();
-  const items = ids.map((id) => byId.get(id));
+  const items = shownEntries().filter((e) => S.picked.has(e.id));
+  const n = items.length;
   const size = items.reduce((n, e) => n + e.size, 0);
   const inRot = items.filter((e) => inRotation(e.id)).length;
-  const none = !ids.length;
+  const none = !n;
   const stack = items.slice(0, 3);
   return `<aside class="side" data-key="side-pick">
     <div class="side-scroll">
       <div class="side-media stack" data-key="sp-stack">${stack.length
         ? stack.map((e, k) => { const t = thumbUrl(e); return `<div class="stack-card s${k}" data-key="sc-${e.id}">${t ? `<img src="${esc(t)}" draggable="false" onerror="this.remove()">` : placeholder(e)}</div>`; }).reverse().join("")
         : `<div class="stack-empty">${ICON.check}</div>`}</div>
-      <div class="side-title">${none ? tr("Select wallpapers") : esc(tr("{n} selected", { n: ids.length }))}</div>
+      <div class="side-title">${none ? tr("Select wallpapers") : esc(tr("{n} selected", { n }))}</div>
       <div class="hint">${none ? tr("Click wallpapers to tick them.") : esc(`${fmtSize(size)}${inRot ? ` · ${tr("{n} in rotation", { n: inRot })}` : ""}`)}</div>
       <div class="side-btns">
         <button class="btn sm press" data-act="pickAll">${tr("Select all")}</button>
         <button class="btn sm press" data-act="pickNone" ${none ? "disabled" : ""}>${tr("Select none")}</button>
       </div>
       <div class="side-acts">
-        <button class="btn block press" data-act="pickRotation" data-on="1" ${none || inRot === ids.length ? "disabled" : ""}>${ICON.cycle}${tr("Add to rotation")}</button>
+        <button class="btn block press" data-act="pickRotation" data-on="1" ${none || inRot === n ? "disabled" : ""}>${ICON.cycle}${tr("Add to rotation")}</button>
         <button class="btn block press" data-act="pickRotation" data-on="0" ${!inRot ? "disabled" : ""}>${tr("Take out of rotation")}</button>
-        <button class="btn block danger press" data-act="pickDelete" ${none ? "disabled" : ""}>${ICON.trash}${none ? tr("Delete") : tr("Delete {n}", { n: ids.length })}</button>
+        <button class="btn block danger press" data-act="pickDelete" ${none ? "disabled" : ""}>${ICON.trash}${none ? tr("Delete") : tr("Delete {n}", { n })}</button>
       </div>
       <div class="group">
         <div class="group-label">${tr("Shortcuts")}</div>
@@ -920,9 +987,25 @@ function pickSideHtml() {
 
 const MARK = document.querySelector(".brand .mark")?.outerHTML ?? "";
 
+function libraryTools() {
+  const { counts } = library();
+  const filters = Object.entries(LIBRARY_FILTERS).filter(([k]) => k === "all" || k === S.filter || counts[k]);
+  const select = (key, label, options) => `<select class="select" id="library-${key}" aria-label="${esc(tr(label))}" title="${esc(tr(label))}">
+    ${options.map(([value, text]) => `<option value="${value}" ${S[key] === value ? "selected" : ""}>${esc(tr(text))}${key === "filter" ? ` (${counts[value]})` : ""}</option>`).join("")}
+  </select>`;
+  return `<div class="sub-bar library-tools">
+    <div class="seg">${filters.map(([k, label]) => `<button class="press ${S.filter === k ? "on" : ""}" data-act="filter" data-v="${k}" aria-pressed="${S.filter === k}">${tr(label)} <span class="muted tnum">${counts[k]}</span></button>`).join("")}</div>
+    ${select("filter", "Filter wallpapers", filters)}
+    ${select("cost", "Playback cost", Object.entries(LIBRARY_COSTS))}
+    ${select("sort", "Sort by", Object.entries(LIBRARY_SORTS))}
+  </div>`;
+}
+
 function renderLibrary() {
   const all = entries();
-  const head = (extra = "") => `<header class="top" data-tauri-drag-region><h1 data-tauri-drag-region>${tr("Library")}${all.length ? `<span class="count tnum">${all.length}</span>` : ""}</h1>
+  const shown = shownEntries();
+  const count = shown.length === all.length ? all.length : `${shown.length} / ${all.length}`;
+  const head = (extra = "") => `<header class="top" data-tauri-drag-region><h1 data-tauri-drag-region>${tr("Library")}${all.length ? `<span class="count tnum" aria-live="polite">${count}</span>` : ""}</h1>
       <span class="sp" data-tauri-drag-region></span>${extra}
       <button class="btn sm icon press" data-act="pick" data-folder="1" title="${esc(tr("Add HTML folder"))}" aria-label="${esc(tr("Add HTML folder"))}">${ICON.folder}</button>
       <button class="btn sm pri press" data-act="pick" data-folder="0">${ICON.plus}${tr("Add files")}</button></header>`;
@@ -935,24 +1018,18 @@ function renderLibrary() {
           <button class="btn press" data-act="tab" data-tab="workshop">${ICON.workshop}${tr("Browse the Workshop")}</button></div>
       </div></div></div>`;
   }
-  // Deleted wallpapers drop out of the selection.
-  for (const id of S.picked) if (!all.some((e) => e.id === id)) S.picked.delete(id);
   const hero = heroItem();
-  const shown = shownEntries();
-  const chips = Object.entries(FILTERS)
-    .map(([k, [f, label]]) => [k, label, all.filter(f).length])
-    .filter(([k, , n]) => k === "all" || k === S.filter || n);
 
   return `<div class="page" data-key="p-library">
-    ${head(`<label class="search">${ICON.search}<input id="search" placeholder="${esc(tr("Search"))}" aria-label="${esc(tr("Search"))}" value="${esc(S.query)}" spellcheck="false"></label>
+    ${head(`<label class="search" title="${esc(tr("Search by name, type, codec or resolution"))} (Ctrl+F)">${ICON.search}<input type="search" id="search" placeholder="${esc(tr("Search"))}" aria-label="${esc(tr("Search"))}" value="${esc(S.query)}" spellcheck="false"></label>
       <button class="btn sm press ${S.picking ? "on" : ""}" data-act="pickMode" title="${esc(tr("Select several wallpapers to delete them or change their rotation together"))}">${ICON.check}${S.picking ? tr("Done") : tr("Select")}</button>`)}
     <div class="body">
-      <section class="page">
-        <div class="sub-bar"><div class="seg">${chips.map(([k, label, n]) => `<button class="press ${S.filter === k ? "on" : ""}" data-act="filter" data-v="${k}">${tr(label)} <span class="muted tnum">${n}</span></button>`).join("")}</div></div>
-        <div class="grid-wrap ${S.picking ? "picking" : ""}">${shown.length ? `<div class="grid">${shown.map((e) => tileHtml(e, e.id === hero.id)).join("")}</div>`
-          : `<div class="empty"><div class="em-ico">${ICON.search}</div><h2>${tr("Nothing matches.")}</h2></div>`}</div>
+      <section class="page library-results">
+        ${libraryTools()}
+        <div class="grid-wrap ${S.picking ? "picking" : ""}">${shown.length ? `<div class="grid" data-key="library-grid" data-library-grid></div>`
+          : `<div class="empty"><div class="em-ico">${ICON.search}</div><h2>${tr("Nothing matches.")}</h2><button class="btn sm press" data-act="clearFilters">${tr("Clear filters")}</button></div>`}</div>
       </section>
-      ${S.picking ? pickSideHtml() : sideHtml(hero)}
+      ${S.picking ? pickSideHtml() : hero ? sideHtml(hero) : ""}
     </div>
   </div>`;
 }
@@ -1125,7 +1202,7 @@ function renderWorkshop() {
 
 function renderDisplays() {
   const ds = S.state.displays;
-  const byId = new Map(entries().map((e) => [e.id, e]));
+  const { byId } = library();
   let map = "";
   if (ds.length) {
     const minX = Math.min(...ds.map((d) => d.x)), minY = Math.min(...ds.map((d) => d.y));
@@ -1225,6 +1302,16 @@ function scheduleRows() {
   return rows.join("");
 }
 
+function updateControls(u) {
+  const hint = u.available ? tr("Backdrop {v} is available. Your library and settings stay.", { v: esc(u.available) })
+    : u.checked && !u.error ? tr("Up to date. Backdrop checks GitHub when it starts and every few hours.")
+    : tr("Backdrop checks GitHub when it starts and every few hours.");
+  const button = u.progress != null ? `<button class="btn sm press" disabled>${tr("Updating {p}%", { p: u.progress })}</button>`
+    : u.available ? `<button class="btn sm pri press" data-act="update">${tr("Update and restart")}</button>`
+    : `<button class="btn sm press" data-act="update" ${u.checking ? "disabled" : ""}>${u.checking ? tr("Checking…") : tr("Check now")}</button>`;
+  return `<div class="what">${tr("Updates")}<div class="hint">${hint}</div></div>${button}`;
+}
+
 function renderSettings() {
   const c = S.state.config;
   const r = c.rotation;
@@ -1235,13 +1322,6 @@ function renderSettings() {
   const speeds = [["0.5", "0.5×"], ["0.75", "0.75×"], ["1", "1×"], ["1.25", "1.25×"], ["1.5", "1.5×"], ["2", "2×"]];
   const langs = [["", tr("System")], ["en", "English"], ["es", "Español"], ["de", "Deutsch"], ["zh-Hans", "简体中文"]];
   const hidden = S.state.workshop.hidden.items.length + S.state.workshop.hidden.creators.length;
-  const u = S.upd;
-  const updHint = u?.available ? tr("Backdrop {v} is available. Your library and settings stay.", { v: esc(u.available) })
-    : u?.checked && !u.error ? tr("Up to date. Backdrop checks GitHub when it starts and every few hours.")
-    : tr("Backdrop checks GitHub when it starts and every few hours.");
-  const updBtn = u?.progress != null ? `<button class="btn sm press" disabled>${tr("Updating {p}%", { p: u.progress })}</button>`
-    : u?.available ? `<button class="btn sm pri press" data-act="update">${tr("Update and restart")}</button>`
-    : `<button class="btn sm press" data-act="update" ${u?.checking ? "disabled" : ""}>${u?.checking ? tr("Checking…") : tr("Check now")}</button>`;
 
   return `<div class="page" data-key="p-settings">
     <header class="top" data-tauri-drag-region><h1 data-tauri-drag-region>${tr("Settings")}</h1><span class="sp" data-tauri-drag-region></span></header>
@@ -1251,6 +1331,8 @@ function renderSettings() {
       row(tr("Fit"), tr("How wallpapers that don't match the screen's shape are scaled."),
         seg("fit", c.fit, [["cover", tr("Fill")], ["contain", tr("Fit")], ["height", tr("Fit height")], ["stretch", tr("Stretch")], ["center", tr("Center")]])),
       row(tr("Speed"), tr("Playback speed for videos."), seg("speed", String(c.speed), speeds)),
+      row(tr("Scene frame limit"), tr("Lower rates reduce GPU work without slowing the animation."),
+        seg("sceneFps", c.sceneFps ?? 30, [15, 20, 24, 30, 60].map((fps) => [String(fps), `${fps} fps`]))),
       `<div class="set-row"><div class="what">${tr("Sound")}<div class="hint">${tr("Videos and HTML wallpapers with audio.")}</div></div>
         ${c.muted ? "" : `<input id="volume" type="range" min="0" max="100" value="${Math.round(c.volume * 100)}" aria-label="${esc(tr("Volume"))}">`}
         ${seg("muted", c.muted ? "1" : "0", [["1", tr("Muted")], ["0", tr("On")]])}</div>`,
@@ -1276,7 +1358,7 @@ function renderSettings() {
       appRuleRows(),
     ].join(""))}
     ${section(tr("App"), "", [
-      u ? row(tr("Updates"), updHint, updBtn) : "",
+      S.upd ? `<div class="set-row" id="settings-update">${updateControls(S.upd)}</div>` : "",
       row(tr("Language"), "", seg("language", c.language, langs)),
       row(tr("Start at login"), tr("Starts in the {tray} without opening this window.", { tray: trayName() }), offOn("autostart", S.state.autostart)),
       row(tr("Library folder"), `<span class="mono">${esc(S.state.libraryDir)}</span>`, `<button class="btn sm press" data-act="openDir">${tr("Open")}</button>`),
@@ -1289,17 +1371,28 @@ function renderSettings() {
   </div>`;
 }
 
-function render() {
+let navState, navTab;
+function render(resetGrid = false) {
   if (!S.state) return;
-  renderNav();
+  if (navState !== S.state || navTab !== S.tab) {
+    renderNav();
+    navState = S.state;
+    navTab = S.tab;
+  }
   const html = S.tab === "displays" ? renderDisplays() : S.tab === "settings" ? renderSettings() : S.tab === "workshop" ? renderWorkshop() : renderLibrary();
   morph($("#page"), html);
+  const grid = $("#page [data-library-grid]");
+  if (grid !== libraryGrid?.grid) {
+    libraryGrid?.observer.disconnect();
+    libraryGrid = grid ? new LibraryGrid(grid) : null;
+  }
+  libraryGrid?.update(shownEntries(), heroItem().id, resetGrid);
   // An open dialog takes the focus, and gives it back to its tile when it closes.
   const dlg = $("#page .dialog");
   if (dlg && !dlg.contains(document.activeElement)) dlg.querySelector(".dlg-foot button:not([disabled])")?.focus({ preventScroll: true });
   else if (!dlg && S.ws.focusBack) $(`#page .tile[data-id="${S.ws.focusBack}"]`)?.focus({ preventScroll: true });
   S.ws.focusBack = dlg ? S.ws.sel : null;
-  syncScroll();
+  if (S.tab === "workshop") syncScroll();
 }
 
 // Tab and Shift+Tab cycle through the buttons and fields in `box` instead of leaving it.
@@ -1315,6 +1408,7 @@ function trapTab(ev, box) {
 
 // Near the bottom of the Workshop the next page loads without a click.
 function syncScroll() {
+  if (libraryGrid) return libraryGrid.draw();
   const wrap = $("#page").querySelector(".grid-wrap");
   const w = S.ws;
   if (wrap && S.tab === "workshop" && w.items?.length && w.more && !w.loading && !w.error
@@ -1328,19 +1422,22 @@ addEventListener("resize", syncScroll);
 function setLang(lang) {
   if (lang === LANG) return;
   LANG = lang;
+  dateFormat = null;
   translateStatic();
 }
 
 listen("state", (e) => {
   S.state = e.payload;
   setLang(S.state.lang);
+  prunePicks();
+  if (!S.state.items.length) leavePicking();
   queueThumbs();
   render();
 });
 
 listen("update", (e) => {
   S.upd = e.payload;
-  render();
+  renderUpdate();
 });
 
 listen("tauri://drag-enter", () => $("#drop").classList.add("on"));

@@ -63,9 +63,9 @@ pub fn steam_dir() -> Option<std::path::PathBuf> {
     [".steam/steam", ".local/share/Steam"].iter().map(|p| home.join(p)).find(|p| p.is_dir())
 }
 
-/// Minutes since midnight. UTC here: this backend only exists for development.
-pub fn local_minutes() -> u16 {
-    ((crate::common::now().rem_euclid(86_400)) / 60) as u16
+/// Calendar minutes in UTC on this development backend.
+pub fn local_minutes() -> i64 {
+    crate::common::now().div_euclid(60)
 }
 
 pub fn running_exes() -> HashSet<String> {

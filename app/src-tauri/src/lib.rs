@@ -17,8 +17,9 @@ mod workshop;
 
 use config::Config;
 use engine::{DisplayView, PlayerParams};
-use library::{ItemView, Library};
+use library::{ItemViews, Library, Views};
 use serde::Serialize;
+use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -183,7 +184,7 @@ pub fn translate_tray(app: &AppHandle) {
 pub struct StateView {
     config: Arc<Config>,
     displays: Vec<DisplayView>,
-    items: Vec<ItemView>,
+    items: ItemViews,
     paused: bool,
     platform: &'static str,
     library_dir: String,
@@ -211,7 +212,7 @@ pub struct WorkshopView {
     /// Workshop ids waiting for Steam to download them.
     pending: Vec<String>,
     /// Workshop id -> library item id.
-    in_library: HashMap<String, String>,
+    in_library: Arc<RawValue>,
     hidden: workshop::Hidden,
     genres: &'static [&'static str],
     /// Workshop id -> [bytes downloaded, total] for downloads Backdrop started through Steam.
@@ -265,10 +266,7 @@ impl Core {
     }
 
     pub fn state_view(&self) -> StateView {
-        let (items, library_dir, in_library) = {
-            let lib = self.library.lock().unwrap();
-            (lib.views(), lib.root.to_string_lossy().to_string(), workshop::in_library(&lib.items))
-        };
+        let Views { items, in_library } = self.library.lock().unwrap().views();
         let config = self.config.lock().unwrap().clone();
         let (pending, hidden) = {
             let ws = self.workshop.lock().unwrap();
@@ -285,7 +283,7 @@ impl Core {
             items,
             paused: self.manual_pause.load(Ordering::Relaxed),
             platform: std::env::consts::OS,
-            library_dir,
+            library_dir: self.root.to_string_lossy().into_owned(),
             autostart: self.app.autolaunch().is_enabled().unwrap_or(false),
             version: env!("CARGO_PKG_VERSION"),
             loopback: self.loopback.as_ref().map(|l| l.base.clone()),

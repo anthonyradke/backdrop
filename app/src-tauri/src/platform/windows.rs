@@ -469,11 +469,10 @@ pub fn steam_dir() -> Option<std::path::PathBuf> {
     path.is_dir().then_some(path)
 }
 
-/// Minutes since local midnight, by the computer's clock and time zone (so daylight saving time
-/// is already applied).
-pub fn local_minutes() -> u16 {
+/// Read the local date and time together. Each calendar day has 1440 wall-clock minutes.
+pub fn local_minutes() -> i64 {
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    t.wHour * 60 + t.wMinute
+    super::calendar_day(t.wYear, t.wMonth, t.wDay) * 1440 + i64::from(t.wHour * 60 + t.wMinute)
 }
 
 /// The file names (lowercase, e.g. `obs64.exe`) of every running process, for the app rules.
