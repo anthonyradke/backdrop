@@ -89,6 +89,8 @@ pub struct Config {
     pub volume: f64,
     /// Video playback rate, 0.25 - 2.0.
     pub speed: f64,
+    /// Render limit for WebGL scenes. Animation speed follows elapsed time independently.
+    pub scene_fps: u8,
     /// Darken the strip under the taskbar so it stays readable.
     pub shade_bar: bool,
     /// Also set a frame of each moving wallpaper as the system wallpaper, so the desktop matches
@@ -122,6 +124,7 @@ impl Default for Config {
             muted: true,
             volume: 0.5,
             speed: 1.0,
+            scene_fps: 30,
             shade_bar: false,
             still_frame: true,
             pause_covered: true,
@@ -139,7 +142,16 @@ impl Default for Config {
 }
 
 pub fn load(path: &Path) -> Config {
-    crate::common::load_json(path)
+    let mut c: Config = crate::common::load_json(path);
+    c.scene_fps = scene_fps(c.scene_fps);
+    c
+}
+
+pub fn scene_fps(fps: u8) -> u8 {
+    match fps {
+        15 | 20 | 24 | 30 | 60 => fps,
+        _ => 30,
+    }
 }
 
 pub fn save(path: &Path, cfg: &Config) {
@@ -162,5 +174,11 @@ mod tests {
         let c: Config = serde_json::from_str(r#"{"fit":"height","rotation":{"minutes":30}}"#).unwrap();
         assert_eq!((c.fit, c.rotation.minutes, c.rotation.on_wake), (Fit::Height, 30, false));
         assert_eq!(c.span, None);
+        assert_eq!(c.scene_fps, 30);
+        let c: Config = serde_json::from_str(r#"{"sceneFps":15}"#).unwrap();
+        assert_eq!(scene_fps(c.scene_fps), 15);
+        assert_eq!(scene_fps(0), 30);
+        assert_eq!(scene_fps(u8::MAX), 30);
+        assert_eq!(serde_json::to_value(c).unwrap()["sceneFps"], 15);
     }
 }

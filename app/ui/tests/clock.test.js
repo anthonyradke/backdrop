@@ -38,6 +38,16 @@ test("a long gap doesn't jump the scene forward", () => {
   assert.ok(drawn.at(-1) <= 0.25 + 1e-9);
 });
 
+test("scene frame limits change the number of draws without changing the animation speed", () => {
+  for (const fps of [15, 20, 24, 30, 60]) {
+    for (const hz of [60, 144]) {
+      const frames = run(hz, 5, fps);
+      assert.ok(Math.abs(frames.length - 5 * fps) <= 2, `${frames.length} frames at ${fps} fps on ${hz} Hz`);
+      assert.ok(Math.abs(frames.at(-1) - 5) <= 1 / fps + 0.002);
+    }
+  }
+});
+
 test("a paused scene schedules no frames, and resuming doesn't jump", () => {
   let pending = null;
   const ctx = load(SCENE, { requestAnimationFrame: (f) => { pending = f; return 1; } });

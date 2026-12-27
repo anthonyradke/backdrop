@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
@@ -66,7 +66,8 @@ pub fn on_main<R: Send + 'static>(app: &AppHandle, f: impl FnOnce() -> R + Send 
 pub struct Core {
     pub app: AppHandle,
     config_path: PathBuf,
-    pub config: Mutex<Config>,
+    /// Ticks and state events share a snapshot without copying the rotation lists.
+    pub config: Mutex<Arc<Config>>,
     pub library: Mutex<Library>,
     /// The library folder (never changes; `library.root` without the lock).
     pub root: PathBuf,
@@ -180,7 +181,7 @@ pub fn translate_tray(app: &AppHandle) {
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct StateView {
-    config: Config,
+    config: Arc<Config>,
     displays: Vec<DisplayView>,
     items: Vec<ItemView>,
     paused: bool,
@@ -228,7 +229,7 @@ impl Core {
     pub fn update_config(&self, f: impl FnOnce(&mut Config)) {
         {
             let mut c = self.config.lock().unwrap();
-            f(&mut c);
+            f(Arc::make_mut(&mut c));
             config::save(&self.config_path, &c);
         }
         self.poke();
@@ -396,9 +397,17 @@ pub fn run() {
             Some(vec!["--hidden"]),
         ))
         .register_asynchronous_uri_scheme_protocol("media", |ctx, req, responder| {
-            // Every video chunk comes through here, so it doesn't wait on the library lock.
+            // Share the blocking pool across chunks. Limit parallel body allocations without
+            // blocking the WebView thread or competing for the library lock.
+            static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
             let root = ctx.app_handle().state::<Core>().root.clone();
-            std::thread::spawn(move || responder.respond(media::handle(&root, &req)));
+            tauri::async_runtime::spawn(async move {
+                let Ok(permit) = READS.acquire().await else { return };
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _permit = permit;
+                    responder.respond(media::handle(&root, &req));
+                });
+            });
         })
         .setup(|app| {
             let handle = app.handle().clone();
@@ -415,7 +424,7 @@ pub fn run() {
                 app: handle.clone(),
                 root: library.root.clone(),
                 config_path,
-                config: Mutex::new(config),
+                config: Mutex::new(Arc::new(config)),
                 library: Mutex::new(library),
                 import_lock: Mutex::new(()),
                 manual_pause: AtomicBool::new(false),

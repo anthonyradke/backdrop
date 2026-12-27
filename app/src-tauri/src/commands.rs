@@ -224,6 +224,7 @@ pub struct SettingsPatch {
     muted: Option<bool>,
     volume: Option<f64>,
     speed: Option<f64>,
+    scene_fps: Option<u8>,
     shade_bar: Option<bool>,
     still_frame: Option<bool>,
     pause_covered: Option<bool>,
@@ -250,6 +251,9 @@ pub fn update_settings(app: AppHandle, core: State<'_, Core>, patch: SettingsPat
     core.update_config(|c| {
         if let Some(v) = patch.speed {
             c.speed = v.clamp(0.25, 2.0);
+        }
+        if let Some(v) = patch.scene_fps {
+            c.scene_fps = config::scene_fps(v);
         }
         if let Some(v) = patch.shade_bar {
             c.shade_bar = v;
@@ -552,10 +556,11 @@ pub fn player_stats(core: State<'_, Core>, id: String, ms: f64, fps: f64, droppe
     if !common::valid_id(&id) || ![ms, fps, dropped].iter().all(|v| v.is_finite() && *v >= 0.0) {
         return Err("bad stats".into());
     }
+    let scene_fps = core.config.lock().unwrap().scene_fps;
     let changed = {
         let mut lib = core.library.lock().unwrap();
         let Some(item) = lib.items.get_mut(&id) else { return Ok(()) };
-        let cost = common::Cost::rate(item.kind, ms, fps.min(1000.0), dropped.min(1.0));
+        let cost = common::Cost::rate(item.kind, ms, fps.min(1000.0), dropped.min(1.0), scene_fps);
         let changed = item.cost.as_ref().map(|c| c.level) != Some(cost.level);
         item.cost = Some(cost);
         if changed {

@@ -82,11 +82,11 @@ pub struct Cost {
 }
 
 impl Cost {
-    /// Rates a measurement. Scenes draw at 30 fps, so ~33 ms is the whole frame budget; a page's
-    /// "busy" time is long tasks per second; video decodes on the GPU, so dropped frames tell.
-    pub fn rate(kind: Kind, ms: f64, fps: f64, dropped: f64) -> Cost {
+    /// Compare scenes to their configured rate. Deliberately limiting one to 15 fps shouldn't
+    /// count as falling behind. Pages report long tasks, videos report dropped frames.
+    pub fn rate(kind: Kind, ms: f64, fps: f64, dropped: f64, scene_fps: u8) -> Cost {
         let level = match kind {
-            Kind::Scene if ms > 8.0 || fps < 24.0 => Level::Heavy,
+            Kind::Scene if ms > 8.0 || fps < f64::from(scene_fps) * 0.8 => Level::Heavy,
             Kind::Scene if ms > 3.0 => Level::Medium,
             Kind::Web if ms > 200.0 || fps < 24.0 => Level::Heavy,
             Kind::Web if ms > 50.0 => Level::Medium,
@@ -474,11 +474,13 @@ mod tests {
 
     #[test]
     fn cost_levels() {
-        assert_eq!(Cost::rate(Kind::Scene, 1.5, 30.0, 0.0).level, Level::Light);
-        assert_eq!(Cost::rate(Kind::Scene, 5.0, 30.0, 0.0).level, Level::Medium);
-        assert_eq!(Cost::rate(Kind::Scene, 2.0, 15.0, 0.0).level, Level::Heavy);
-        assert_eq!(Cost::rate(Kind::Web, 300.0, 60.0, 0.0).level, Level::Heavy);
-        assert_eq!(Cost::rate(Kind::Video, 0.0, 30.0, 0.02).level, Level::Medium);
+        assert_eq!(Cost::rate(Kind::Scene, 1.5, 30.0, 0.0, 30).level, Level::Light);
+        assert_eq!(Cost::rate(Kind::Scene, 5.0, 30.0, 0.0, 30).level, Level::Medium);
+        assert_eq!(Cost::rate(Kind::Scene, 2.0, 15.0, 0.0, 30).level, Level::Heavy);
+        assert_eq!(Cost::rate(Kind::Scene, 2.0, 15.0, 0.0, 15).level, Level::Light);
+        assert_eq!(Cost::rate(Kind::Scene, 2.0, 10.0, 0.0, 15).level, Level::Heavy);
+        assert_eq!(Cost::rate(Kind::Web, 300.0, 60.0, 0.0, 15).level, Level::Heavy);
+        assert_eq!(Cost::rate(Kind::Video, 0.0, 30.0, 0.02, 60).level, Level::Medium);
     }
 
     #[test]

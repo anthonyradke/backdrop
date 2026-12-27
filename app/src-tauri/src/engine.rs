@@ -3,7 +3,7 @@
 //! images), closes windows nobody needs, and pauses players that can't be seen. A spanned wallpaper
 //! goes through the same steps once, with the rectangle around all the displays as its one display.
 
-use crate::config::{AppAction, Fit};
+use crate::config::{AppAction, Config, Fit};
 use crate::{log, platform, Core};
 use crate::common::{Item, Kind};
 use serde::Serialize;
@@ -58,6 +58,7 @@ pub struct PlayerParams {
     pub muted: bool,
     pub volume: f64,
     pub speed: f64,
+    pub scene_fps: u8,
     pub paused: bool,
     /// Strips to darken for the taskbars, one per display the window covers; empty for none.
     pub shade: Vec<Strip>,
@@ -280,6 +281,27 @@ fn create_player(app: &AppHandle, label: &str, d: &Display) -> tauri::Result<Web
     b.build()
 }
 
+/// Snapshot only the wallpapers needed on connected displays. A span supersedes their
+/// individual assignments, and several displays can share the same item.
+fn active_items<'a>(
+    cfg: &'a Config,
+    displays: &[Display],
+    library: &HashMap<String, Item>,
+) -> HashMap<&'a str, Item> {
+    let mut active = HashMap::new();
+    for d in displays {
+        if let Some(id) = cfg.span.as_deref().or_else(|| cfg.assignments.get(&d.key).map(String::as_str)) {
+            if let Some(item) = library.get(id) {
+                active.entry(id).or_insert_with(|| item.clone());
+            }
+        }
+        if cfg.span.is_some() {
+            break;
+        }
+    }
+    active
+}
+
 impl Engine {
     fn tick(&mut self) {
         // Measured before anything else, so a tick that returns early still counts as one.
@@ -294,14 +316,8 @@ impl Engine {
         let app = self.app.clone();
         let core = app.state::<Core>();
         let cfg = core.config.lock().unwrap().clone();
-        let (root, items): (_, HashMap<String, Item>) = {
-            let lib = core.library.lock().unwrap();
-            let wanted: HashSet<&String> = cfg.assignments.values().chain(&cfg.span).collect();
-            (
-                lib.root.clone(),
-                lib.items.iter().filter(|(id, _)| wanted.contains(id)).map(|(k, v)| (k.clone(), v.clone())).collect(),
-            )
-        };
+        let items = active_items(&cfg, &displays, &core.library.lock().unwrap().items);
+        let moving = items.values().any(|item| !uses_native(item));
 
         let slept = std::mem::take(&mut self.woke);
         if slept {
@@ -311,30 +327,32 @@ impl Engine {
             }
         }
 
-        if slept || self.battery_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(15)) {
+        if !moving {
+            self.battery_checked = None;
+        } else if slept || self.battery_checked.is_none_or(|t| t.elapsed() > Duration::from_secs(15)) {
             self.on_battery = platform::on_battery();
             self.low_power = platform::low_power();
             self.battery_checked = Some(Instant::now());
         }
         let manual = core.manual_pause.load(Ordering::Relaxed);
         // Listing processes takes a few milliseconds, so only with rules, and every few seconds.
-        if cfg.app_rules.is_empty() {
+        if !moving || cfg.app_rules.is_empty() {
             self.running = (HashSet::new(), None);
         } else if self.running.1.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
             self.running = (platform::running_exes(), Some(Instant::now()));
         }
         let rule_on = |action| cfg.app_rules.iter().any(|r| r.action == action && self.running.0.contains(&r.exe));
         let (app_pause, app_mute) = (rule_on(AppAction::Pause), rule_on(AppAction::Mute));
-        let locked = cfg.pause_locked && platform::locked();
+        let locked = moving && cfg.pause_locked && platform::locked();
         let focused =
-            if cfg.pause_focused && !self.slots.is_empty() { platform::focused(&self.app, &displays) } else { HashSet::new() };
+            if moving && cfg.pause_focused { platform::focused(&self.app, &displays) } else { HashSet::new() };
         let spanning = cfg.span.is_some();
         let targets = if spanning { vec![span_rect(&displays)] } else { displays.clone() };
         // Windows has one wallpaper position for every monitor, so "fit height" is decided once,
         // by the main display's picture, and every display uses that.
         let shared_fit = {
             let primary = targets.iter().find(|d| d.primary).or(targets.first());
-            let item = primary.and_then(|d| cfg.span.as_ref().or(cfg.assignments.get(&d.key))).and_then(|id| items.get(id));
+            let item = primary.and_then(|d| cfg.span.as_ref().or_else(|| cfg.assignments.get(&d.key))).and_then(|id| items.get(id.as_str()));
             match (primary, item) {
                 (Some(d), Some(item)) => native_fit(cfg.fit, (item.width, item.height), d),
                 _ => native_fit(cfg.fit, (None, None), &span_rect(&displays)),
@@ -345,18 +363,19 @@ impl Engine {
         let mut wanted: HashSet<String> = HashSet::new();
         let mut native_now: HashSet<String> = HashSet::new();
         for d in &targets {
-            let assigned = cfg.span.as_ref().or(cfg.assignments.get(&d.key)).cloned();
+            let assigned = cfg.span.as_ref().or_else(|| cfg.assignments.get(&d.key)).cloned();
             let mut status = Status::Idle;
             let mut reason = None;
-            if let Some(item) = assigned.as_ref().and_then(|id| items.get(id)) {
+            if let Some(item) = assigned.as_deref().and_then(|id| items.get(id)) {
                 // Still images are the wallpaper; moving ones can leave a frame of themselves as it.
-                let frame = root.join(&item.id).join(FRAME);
-                let native_src = if uses_native(item) {
-                    Some((item.id.clone(), root.join(&item.id).join(&item.file)))
-                } else if platform::NATIVE_IMAGES && cfg.still_frame && item.kind != Kind::Web && frame.is_file() {
-                    Some((format!("{}#frame", item.id), frame.clone()))
+                let native = uses_native(item);
+                let wants_frame = !native && platform::NATIVE_IMAGES && cfg.still_frame && item.kind != Kind::Web;
+                let frame = wants_frame.then(|| core.root.join(&item.id).join(FRAME)).filter(|p| p.is_file());
+                let capture = wants_frame && frame.is_none();
+                let native_src = if native {
+                    Some((item.id.clone(), core.root.join(&item.id).join(&item.file)))
                 } else {
-                    None
+                    frame.map(|path| (format!("{}#frame", item.id), path))
                 };
                 if let Some((native_id, path)) = native_src {
                     native_now.insert(d.key.clone());
@@ -383,7 +402,7 @@ impl Engine {
                         }
                     }
                 }
-                if uses_native(item) {
+                if native {
                     status = Status::Image;
                 } else {
                     reason = [
@@ -400,7 +419,6 @@ impl Engine {
                     .find(|(on, _)| *on)
                     .map(|(_, why)| why);
                     let paused = reason.is_some();
-                    let wants_frame = platform::NATIVE_IMAGES && cfg.still_frame && item.kind != Kind::Web;
                     let params = PlayerParams {
                         kind: item.kind,
                         src: crate::library::Library::player_src(item),
@@ -408,6 +426,7 @@ impl Engine {
                         muted: cfg.muted || app_mute,
                         volume: cfg.volume.clamp(0.0, 1.0),
                         speed: cfg.speed.clamp(0.25, 2.0),
+                        scene_fps: cfg.scene_fps,
                         paused,
                         shade: if !cfg.shade_bar {
                             vec![]
@@ -416,7 +435,7 @@ impl Engine {
                         } else {
                             strips(d, std::slice::from_ref(d))
                         },
-                        capture: (wants_frame && !frame.is_file()).then(|| item.id.clone()),
+                        capture: capture.then(|| item.id.clone()),
                         fallback: core.loopback.as_ref().map(|l| l.base.clone()),
                         web: (item.kind == Kind::Web).then(|| core.loopback.as_ref().map(|l| l.web_base(&item.id))).flatten(),
                         rect: [d.x, d.y, d.width as i32, d.height as i32],
@@ -448,19 +467,12 @@ impl Engine {
         }
 
         // Visibility for the next tick (needs the windows to exist first).
-        let wins: Vec<(String, WebviewWindow, Display)> = self
-            .slots
-            .iter()
-            .filter_map(|(k, s)| self.app.get_webview_window(&s.label).map(|w| (k.clone(), w, s.display.clone())))
-            .collect();
         // The spanned player is checked against each display: it's covered once they all are.
-        let checks: Vec<(String, WebviewWindow, Display)> = if spanning {
-            wins.iter().flat_map(|(_, w, _)| displays.iter().map(|d| (d.key.clone(), w.clone(), d.clone()))).collect()
-        } else {
-            wins
-        };
-        let mut covered =
-            if cfg.pause_covered && !checks.is_empty() { platform::covered(&self.app, &checks) } else { HashSet::new() };
+        let mut covered = HashSet::new();
+        if cfg.pause_covered && !self.slots.is_empty() {
+            let checks: Vec<_> = displays.iter().filter(|d| spanning || self.slots.contains_key(&d.key)).collect();
+            covered = platform::covered(&checks);
+        }
         if spanning {
             covered = if covered.len() == displays.len() { HashSet::from([SPAN_KEY.to_string()]) } else { HashSet::new() };
         }
@@ -556,6 +568,31 @@ mod tests {
 
     fn screen(key: &str, x: i32, y: i32, width: u32, height: u32) -> Display {
         Display { key: key.into(), name: key.into(), x, y, width, height, scale: 1.0, primary: x == 0 && y == 0 }
+    }
+
+    #[test]
+    fn snapshot_includes_only_active_connected_wallpapers() {
+        let displays = [screen("a", 0, 0, 1920, 1080), screen("b", 1920, 0, 1920, 1080)];
+        let items: HashMap<_, _> = (0..3000).map(|n| {
+            let id = format!("{n:016x}");
+            (id.clone(), Item { id, ..Default::default() })
+        }).collect();
+        let mut cfg = Config::default();
+        let first = "0000000000000000";
+        let second = "0000000000000001";
+        assert!(active_items(&cfg, &displays, &items).is_empty());
+        cfg.assignments.insert("disconnected".into(), second.into());
+        cfg.assignments.insert("a".into(), first.into());
+        cfg.assignments.insert("b".into(), first.into());
+        let active = active_items(&cfg, &displays, &items);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[first].id, first);
+        cfg.assignments.insert("b".into(), "missing".into());
+        assert_eq!(active_items(&cfg, &displays, &items).len(), 1);
+        cfg.span = Some(second.into());
+        let active = active_items(&cfg, &displays, &items);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[second].id, second);
     }
 
     #[test]

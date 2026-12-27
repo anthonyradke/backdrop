@@ -152,69 +152,52 @@ pub fn handle(root: &Path, req: &Request<Vec<u8>>) -> Response<Vec<u8>> {
     let Ok(mut file) = File::open(&path) else {
         return empty(StatusCode::NOT_FOUND);
     };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let Ok(meta) = file.metadata() else {
+        return empty(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    if !meta.is_file() {
+        return empty(StatusCode::NOT_FOUND);
+    }
+    let len = meta.len();
     let ctype = content_type(&path);
-    let builder = Response::builder()
+    let mut builder = Response::builder()
         .header(header::CONTENT_TYPE, ctype)
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .header(header::CACHE_CONTROL, "no-cache");
 
     let range = req.headers().get(header::RANGE).and_then(|v| v.to_str().ok());
-    match range {
+    // Compute the same headers for HEAD and GET before allocating or reading any body.
+    let (start, count) = match range {
         Some(r) => {
             let Some((start, end)) = parse_range(r, len) else {
-                return Response::builder()
+                return builder
                     .status(StatusCode::RANGE_NOT_SATISFIABLE)
                     .header(header::CONTENT_RANGE, format!("bytes */{len}"))
                     .body(Vec::new())
                     .unwrap();
             };
-            let end = end.min(start + MAX_CHUNK - 1);
-            if req.method() == tauri::http::Method::HEAD {
-                return builder
-                    .status(StatusCode::PARTIAL_CONTENT)
-                    .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"))
-                    .header(header::CONTENT_LENGTH, end - start + 1)
-                    .body(Vec::new())
-                    .unwrap();
-            }
-            let mut buf = vec![0u8; (end - start + 1) as usize];
-            if file.seek(SeekFrom::Start(start)).and_then(|_| file.read_exact(&mut buf)).is_err() {
-                return empty(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-            builder
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header(header::CONTENT_RANGE, format!("bytes {start}-{end}/{len}"))
-                .header(header::CONTENT_LENGTH, buf.len())
-                .body(buf)
-                .unwrap()
+            (start, (end - start + 1).min(MAX_CHUNK))
         }
-        // Files go whole, up to MAX_WHOLE. A bigger one without a Range header gets its first chunk
-        // as a partial response, so a stray plain GET of a multi-GB video can't load it all into memory.
-        None if len <= MAX_WHOLE => {
-            let mut buf = Vec::with_capacity(len as usize);
-            if file.read_to_end(&mut buf).is_err() {
-                return empty(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-            if req.method() == tauri::http::Method::HEAD {
-                return builder.status(StatusCode::OK).header(header::CONTENT_LENGTH, len).body(Vec::new()).unwrap();
-            }
-            builder.status(StatusCode::OK).header(header::CONTENT_LENGTH, buf.len()).body(buf).unwrap()
+        // A stray plain GET of a multi-GB video gets its first chunk only.
+        None if len > MAX_WHOLE => (0, MAX_CHUNK),
+        None => (0, len),
+    };
+    if range.is_some() || count < len {
+        builder = builder.status(StatusCode::PARTIAL_CONTENT)
+            .header(header::CONTENT_RANGE, format!("bytes {start}-{}/{len}", start + count - 1));
+    }
+    let mut buf = Vec::new();
+    if req.method() != tauri::http::Method::HEAD {
+        if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+            return empty(StatusCode::INTERNAL_SERVER_ERROR);
         }
-        None => {
-            let mut buf = vec![0u8; MAX_CHUNK as usize];
-            if file.read_exact(&mut buf).is_err() {
-                return empty(StatusCode::INTERNAL_SERVER_ERROR);
-            }
-            builder
-                .status(StatusCode::PARTIAL_CONTENT)
-                .header(header::CONTENT_RANGE, format!("bytes 0-{}/{len}", MAX_CHUNK - 1))
-                .header(header::CONTENT_LENGTH, buf.len())
-                .body(buf)
-                .unwrap()
+        buf.resize(count as usize, 0);
+        if file.read_exact(&mut buf).is_err() {
+            return empty(StatusCode::INTERNAL_SERVER_ERROR);
         }
     }
+    builder.header(header::CONTENT_LENGTH, count).body(buf).unwrap()
 }
 
 #[cfg(test)]
@@ -237,6 +220,25 @@ mod tests {
         assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(r.body().len() as u64, MAX_CHUNK);
         assert_eq!(r.headers()[header::CONTENT_RANGE], format!("bytes 0-{}/{}", MAX_CHUNK - 1, MAX_WHOLE + 10));
+        let head = get("media.mp4", "HEAD");
+        assert!(head.body().is_empty());
+        assert_eq!(head.status(), r.status());
+        assert_eq!(head.headers(), r.headers());
+        let request = |method: &str, range: &str| {
+            let req = Request::builder().method(method).uri(format!("media://localhost/{id}/media.mp4"))
+                .header(header::RANGE, range).body(Vec::new()).unwrap();
+            handle(&root, &req)
+        };
+        let head = request("HEAD", "bytes=8-");
+        assert!(head.body().is_empty());
+        assert_eq!(head.headers()[header::CONTENT_RANGE], format!("bytes 8-{}/{}", 7 + MAX_CHUNK, MAX_WHOLE + 10));
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], MAX_CHUNK.to_string());
+        assert_eq!(request("HEAD", "bytes=-0").status(), StatusCode::RANGE_NOT_SATISFIABLE);
+        let end = request("GET", "bytes=-10");
+        assert_eq!(end.body().len(), 10);
+        assert_eq!(end.headers(), request("HEAD", "bytes=-10").headers());
+        std::fs::write(root.join(id).join("empty"), b"").unwrap();
+        assert_eq!(get("empty", "GET").headers()[header::CONTENT_LENGTH], "0");
         let r = get("small.json", "GET");
         assert_eq!((r.status(), r.body().as_slice()), (StatusCode::OK, &b"{}"[..]));
         let r = get("small.json", "HEAD");

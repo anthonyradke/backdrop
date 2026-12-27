@@ -26,8 +26,7 @@ pub fn spectrum() -> Vec<f32> {
     let mut s = STATE.lock().unwrap();
     s.asked = Some(Instant::now());
     if !s.running && capture::SUPPORTED {
-        s.running = true;
-        std::thread::Builder::new().name("backdrop-audio".into()).spawn(capture::run).ok();
+        s.running = std::thread::Builder::new().name("backdrop-audio".into()).spawn(capture::run).is_ok();
     }
     s.levels.iter().flatten().copied().collect()
 }
@@ -77,40 +76,47 @@ fn fft(re: &mut [f32], im: &mut [f32]) {
     }
 }
 
-/// Levels of `FFT` samples, in bands spaced logarithmically from 40 Hz up.
-fn analyze(samples: &[f32], rate: f32) -> [f32; BANDS] {
-    let mut re = [0f32; FFT];
-    let mut im = [0f32; FFT];
-    for (i, s) in samples.iter().take(FFT).enumerate() {
-        let hann = 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (FFT - 1) as f32).cos();
-        re[i] = s * hann;
-    }
-    fft(&mut re, &mut im);
-    let top = (rate / 2.0).min(18_000.0);
-    let hz_per_bin = rate / FFT as f32;
-    let mut out = [0f32; BANDS];
-    for (b, level) in out.iter_mut().enumerate() {
-        let edge = |x: f32| 40.0 * (top / 40.0).powf(x / BANDS as f32);
-        let first = (edge(b as f32) / hz_per_bin).floor() as usize;
-        let last = ((edge(b as f32 + 1.0) / hz_per_bin).ceil() as usize).clamp(first + 1, FFT / 2);
-        let peak = (first..last).map(|i| (re[i] * re[i] + im[i] * im[i]).sqrt()).fold(0.0, f32::max);
-        // Decibels, with -60 dB as silence. A full-scale sine under the window peaks near FFT / 4.
-        let db = 20.0 * (peak / (FFT as f32 / 4.0)).max(1e-6).log10();
-        *level = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
-    }
-    out
-}
-
 /// Feeds interleaved audio in and publishes levels every time enough has arrived.
 struct Analyzer {
-    rate: f32,
     channels: usize,
     buffers: [Vec<f32>; 2],
+    hann: [f32; FFT],
+    bands: [std::ops::Range<usize>; BANDS],
 }
 
 impl Analyzer {
     fn new(rate: u32, channels: usize) -> Self {
-        Self { rate: rate as f32, channels: channels.max(1), buffers: [Vec::with_capacity(FFT * 2), Vec::with_capacity(FFT * 2)] }
+        // The window and band edges stay fixed for the lifetime of the audio device.
+        let hann = std::array::from_fn(|i| {
+            0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / (FFT - 1) as f32).cos()
+        });
+        let rate = rate.max(1) as f32;
+        let top = (rate / 2.0).min(18_000.0);
+        let hz_per_bin = rate / FFT as f32;
+        let edge = |b: usize| 40.0 * (top / 40.0).powf(b as f32 / BANDS as f32) / hz_per_bin;
+        let bands = std::array::from_fn(|b| {
+            let first = (edge(b).floor() as usize).min(FFT / 2 - 1);
+            let last = (edge(b + 1).ceil() as usize).clamp(first + 1, FFT / 2);
+            first..last
+        });
+        let buffers = [Vec::with_capacity(FFT * 2), Vec::with_capacity(if channels > 1 { FFT * 2 } else { 0 })];
+        Self { channels: channels.max(1), buffers, hann, bands }
+    }
+
+    fn analyze(&self, samples: &[f32]) -> [f32; BANDS] {
+        // Still publish the silent result so the previous levels decay normally.
+        if samples.iter().all(|&s| s == 0.0) {
+            return [0.0; BANDS];
+        }
+        let mut re = std::array::from_fn::<_, FFT, _>(|i| samples[i] * self.hann[i]);
+        let mut im = [0f32; FFT];
+        fft(&mut re, &mut im);
+        std::array::from_fn(|b| {
+            let peak = self.bands[b].clone().map(|i| re[i] * re[i] + im[i] * im[i]).fold(0.0, f32::max).sqrt();
+            // Decibels, with -60 dB as silence. A full-scale sine under the window peaks near FFT / 4.
+            let db = 20.0 * (peak / (FFT as f32 / 4.0)).max(1e-6).log10();
+            ((db + 60.0) / 60.0).clamp(0.0, 1.0)
+        })
     }
 
     fn push(&mut self, interleaved: impl Iterator<Item = f32>) {
@@ -121,19 +127,19 @@ impl Analyzer {
                 _ => {}
             }
         }
-        // A mono device feeds both sides.
-        if self.channels == 1 {
-            let copy = self.buffers[0].clone();
-            self.buffers[1] = copy;
-        }
-        while self.buffers[0].len() >= FFT && self.buffers[1].len() >= FFT {
-            let left = analyze(&self.buffers[0][..FFT], self.rate);
-            let right = analyze(&self.buffers[1][..FFT], self.rate);
+        // Half overlap. A mono device feeds both sides from one transform.
+        let mut start = 0;
+        let channels = self.channels.min(2);
+        let ready = self.buffers[channels - 1].len();
+        while start + FFT <= ready {
+            let left = self.analyze(&self.buffers[0][start..start + FFT]);
+            let right = if channels == 1 { left } else { self.analyze(&self.buffers[1][start..start + FFT]) };
             publish([left, right]);
-            // Half overlap keeps the levels moving at about 80 updates a second at 44.1 kHz.
-            for b in &mut self.buffers {
-                b.drain(..FFT / 2);
-            }
+            start += FFT / 2;
+        }
+        // A packet can span multiple windows. Shift the remaining samples just once.
+        for b in &mut self.buffers[..channels] {
+            b.drain(..start);
         }
     }
 }
@@ -248,19 +254,39 @@ mod tests {
 
     #[test]
     fn a_tone_lands_in_the_right_band() {
-        let rate = 48_000.0;
-        let low = loudest(&analyze(&tone(100.0, rate), rate));
-        let mid = loudest(&analyze(&tone(1_000.0, rate), rate));
-        let high = loudest(&analyze(&tone(10_000.0, rate), rate));
-        assert!(low < mid && mid < high, "{low} {mid} {high}");
-        assert!(analyze(&tone(1_000.0, rate), rate)[mid] > 0.8);
+        for rate in [44_100, 48_000, 96_000] {
+            let analyzer = Analyzer::new(rate, 2);
+            let levels = |hz| analyzer.analyze(&tone(hz, rate as f32));
+            let low = loudest(&levels(100.0));
+            let mid = loudest(&levels(1_000.0));
+            let high = loudest(&levels(10_000.0));
+            assert!(low < mid && mid < high, "{low} {mid} {high}");
+            assert!(levels(1_000.0)[mid] > 0.8);
+        }
     }
 
     #[test]
     fn silence_is_zero_and_nothing_overflows() {
-        assert!(analyze(&[0.0; FFT], 48_000.0).iter().all(|v| *v == 0.0));
+        let a = Analyzer::new(48_000, 2);
+        assert!(a.analyze(&[0.0; FFT]).iter().all(|v| *v == 0.0));
         let loud = vec![10.0; FFT];
-        assert!(analyze(&loud, 48_000.0).iter().all(|v| (0.0..=1.0).contains(v)));
+        assert!(a.analyze(&loud).iter().all(|v| (0.0..=1.0).contains(v)));
+    }
+
+    #[test]
+    fn mono_packets_share_the_transform_and_keep_overlap() {
+        let mut a = Analyzer::new(48_000, 1);
+        let samples = tone(1_000.0, 48_000.0);
+        a.push(samples[..123].iter().copied());
+        a.push(samples[123..].iter().chain(&samples).copied());
+        assert_eq!(a.buffers[0], samples[FFT / 2..]);
+        assert!(a.buffers[1].is_empty());
+        let [left, right] = STATE.lock().unwrap().levels;
+        assert_eq!(left, right);
+        assert!(left[loudest(&left)] > 0.8);
+        a.push(std::iter::repeat_n(0.0, FFT));
+        let peak = loudest(&left);
+        assert!(STATE.lock().unwrap().levels[0][peak] < left[peak]);
     }
 
     #[test]

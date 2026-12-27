@@ -131,7 +131,7 @@ pub async fn advance(app: &AppHandle, why: Why) -> Result<(), String> {
         .filter(|(_, ids)| !ids.is_empty())
         .collect();
     let shuffle = matches!(why, Why::Start | Why::Wake) || cfg.rotation.order == Order::Shuffle;
-    if let Some(cur) = cfg.span {
+    if let Some(cur) = cfg.span.clone() {
         // A spanned wallpaper changes as one and stays spanned.
         let current = BTreeMap::from([(SPAN_KEY.to_string(), cur)]);
         let picks = plan(&pool, &BTreeMap::new(), &current, &[SPAN_KEY.to_string()], false, shuffle, rand_below);

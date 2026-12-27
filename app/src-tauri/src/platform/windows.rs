@@ -243,22 +243,39 @@ pub fn after_close(_app: &AppHandle) {
     refresh_desktop();
 }
 
-struct CoverScan {
+struct CoverScan<'a> {
     pid: u32,
     foreground: HWND,
-    hits: Vec<RECT>,
+    remaining: Vec<&'a Display>,
+    hits: HashSet<String>,
+}
+
+impl CoverScan<'_> {
+    /// A maximized app can leave the taskbar visible. Fullscreen windows, including
+    /// borderless games stretched across multiple screens, count on every screen they fill.
+    fn record(&mut self, maximized: Option<RECT>, bounds: Option<RECT>) {
+        self.remaining.retain(|d| {
+            let fills = bounds.is_some_and(|r| {
+                r.left <= d.x && r.top <= d.y
+                    && r.right as i64 >= d.x as i64 + d.width as i64
+                    && r.bottom as i64 >= d.y as i64 + d.height as i64
+            });
+            if fills || maximized.is_some_and(|m| rect_eq(&m, d)) {
+                self.hits.insert(d.key.clone());
+                false
+            } else {
+                true
+            }
+        });
+    }
 }
 
 /// A display counts as covered when a visible, non-cloaked window from another app is maximized
 /// on it, or fills it completely (fullscreen games and video). Click-through overlays don't count.
-pub fn covered(_app: &AppHandle, wins: &[(String, WebviewWindow, Display)]) -> HashSet<String> {
+pub fn covered(displays: &[&Display]) -> HashSet<String> {
     unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
-        let scan = &mut *(lp.0 as *mut CoverScan);
+        let scan = &mut *(lp.0 as *mut CoverScan<'_>);
         if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
-            return BOOL(1);
-        }
-        let mut cloaked = 0u32;
-        if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4).is_ok() && cloaked != 0 {
             return BOOL(1);
         }
         let mut pid = 0u32;
@@ -270,48 +287,76 @@ pub fn covered(_app: &AppHandle, wins: &[(String, WebviewWindow, Display)]) -> H
         if ex & (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) != 0 {
             return BOOL(1);
         }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut _, 4).is_ok() && cloaked != 0 {
+            return BOOL(1);
+        }
         if matches!(
             class_name(h).as_str(),
             "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow"
         ) {
             return BOOL(1);
         }
-        let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONULL);
-        if mon.is_invalid() {
-            return BOOL(1);
-        }
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
-            return BOOL(1);
-        }
-        let m = mi.rcMonitor;
-        let zoomed = IsZoomed(h).as_bool();
-        let mut r = RECT::default();
-        let got = DwmGetWindowAttribute(
-            h,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut r as *mut RECT as *mut _,
-            std::mem::size_of::<RECT>() as u32,
-        )
-        .is_ok()
-            || GetWindowRect(h, &mut r).is_ok();
-        let fills = got && r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
-        // Only trust "fills the screen" for the foreground window or maximized ones; some apps
-        // park big invisible helper windows that would otherwise pause everything.
-        if zoomed || (fills && h == scan.foreground) || (fills && ex & WS_EX_TOOLWINDOW.0 == 0) {
-            scan.hits.push(m);
-        }
-        BOOL(1)
+        let maximized = if IsZoomed(h).as_bool() {
+            let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONULL);
+            let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+            (!mon.is_invalid() && GetMonitorInfoW(mon, &mut mi).as_bool()).then_some(mi.rcMonitor)
+        } else {
+            None
+        };
+        // Ignore oversized background tool windows unless one is actually maximized.
+        let bounds = if h == scan.foreground || ex & WS_EX_TOOLWINDOW.0 == 0 {
+            let mut r = RECT::default();
+            let got = DwmGetWindowAttribute(
+                h,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                &mut r as *mut RECT as *mut _,
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_ok() || GetWindowRect(h, &mut r).is_ok();
+            got.then_some(r)
+        } else {
+            None
+        };
+        scan.record(maximized, bounds);
+        BOOL::from(!scan.remaining.is_empty())
     }
 
-    let mut scan = CoverScan { pid: std::process::id(), foreground: unsafe { GetForegroundWindow() }, hits: vec![] };
+    let mut scan = CoverScan {
+        pid: std::process::id(),
+        foreground: unsafe { GetForegroundWindow() },
+        remaining: displays.to_vec(),
+        hits: HashSet::new(),
+    };
     unsafe {
-        let _ = EnumWindows(Some(each), LPARAM(&mut scan as *mut CoverScan as isize));
+        let _ = EnumWindows(Some(each), LPARAM(&mut scan as *mut CoverScan<'_> as isize));
     }
-    wins.iter()
-        .filter(|(_, _, d)| scan.hits.iter().any(|r| rect_eq(r, d)))
-        .map(|(k, _, _)| k.clone())
-        .collect()
+    scan.hits
+}
+
+#[cfg(test)]
+#[test]
+fn spanning_windows_cover_all_filled_displays() {
+    let screen = |x| Display {
+        key: format!("{x}"), name: String::new(), x, y: 0, width: 1920, height: 1080, scale: 1.0, primary: x == 0,
+    };
+    let (left, right) = (screen(-1920), screen(0));
+    let scan = || CoverScan {
+        pid: 0, foreground: HWND::default(), remaining: vec![&left, &right], hits: HashSet::new(),
+    };
+    let full = RECT { left: -1920, top: 0, right: 1920, bottom: 1080 };
+    let mut both = scan();
+    both.record(None, Some(full));
+    assert!(both.remaining.is_empty());
+    assert_eq!(both.hits.len(), 2);
+
+    let mut partial = scan();
+    partial.record(None, Some(RECT { right: 1919, ..full }));
+    assert_eq!(partial.remaining, [&right]);
+    partial.record(None, Some(RECT { bottom: 1040, ..full }));
+    assert_eq!(partial.remaining, [&right]);
+    partial.record(Some(RECT { left: 0, ..full }), None);
+    assert!(partial.remaining.is_empty());
 }
 
 pub fn on_battery() -> bool {

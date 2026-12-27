@@ -29,7 +29,7 @@ pub fn set_span_image(_app: &AppHandle, _path: &Path) -> Result<(), String> {
     Err("not supported on this OS".into())
 }
 
-pub fn covered(_app: &AppHandle, _wins: &[(String, WebviewWindow, Display)]) -> HashSet<String> {
+pub fn covered(_displays: &[&Display]) -> HashSet<String> {
     HashSet::new()
 }
 

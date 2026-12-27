@@ -26,7 +26,8 @@ const MAX_LINE: u64 = 8 << 10;
 /// Connections served at once; more are closed straight away.
 const MAX_CONNECTIONS: usize = 64;
 /// Wallpaper Engine's web API for HTML wallpapers, injected into their pages.
-const WEB_SHIM: &str = include_str!("webshim.js");
+const WEB_SHIM: &str = concat!("<script>", include_str!("webshim.js"), "</script>");
+const HTML_PREFIX: u64 = 64 << 10;
 
 fn token() -> String {
     // RandomState is seeded from the OS's random source.
@@ -108,20 +109,20 @@ fn route(path: &str, secret: &str) -> Option<(String, bool)> {
 
 /// Puts the shim at the start of the page's `<head>` (or as early as the markup allows), so it runs
 /// before the wallpaper's own scripts and its API exists when they look for it.
-fn inject_shim(html: &[u8]) -> Vec<u8> {
-    let tag = format!("<script>{WEB_SHIM}</script>");
-    let lower: Vec<u8> = html.iter().take(64 << 10).map(u8::to_ascii_lowercase).collect();
+fn write_page(mut file: impl Read, out: &mut impl Write, len: u64) -> io::Result<()> {
+    let mut prefix = vec![0; len.min(HTML_PREFIX) as usize];
+    file.read_exact(&mut prefix)?;
     let after = |needle: &[u8]| -> Option<usize> {
-        let at = lower.windows(needle.len()).position(|w| w == needle)?;
-        let close = lower[at..].iter().position(|&b| b == b'>')?;
+        let at = prefix.windows(needle.len()).position(|w| w.eq_ignore_ascii_case(needle))?;
+        let close = prefix[at..].iter().position(|&b| b == b'>')?;
         Some(at + close + 1)
     };
     let at = after(b"<head").or_else(|| after(b"<html")).or_else(|| after(b"<!doctype")).unwrap_or(0);
-    let mut out = Vec::with_capacity(html.len() + tag.len());
-    out.extend_from_slice(&html[..at]);
-    out.extend_from_slice(tag.as_bytes());
-    out.extend_from_slice(&html[at..]);
-    out
+    out.write_all(&prefix[..at])?;
+    out.write_all(WEB_SHIM.as_bytes())?;
+    out.write_all(&prefix[at..])?;
+    io::copy(&mut file.take(len - prefix.len() as u64), out)?;
+    Ok(())
 }
 
 /// Reads one line of at most `MAX_LINE` bytes.
@@ -189,22 +190,21 @@ fn serve(stream: TcpStream, root: &Path, secret: &str) -> io::Result<()> {
         return respond(&mut out, "404 Not Found", &[("Content-Length", "0".into())]);
     };
     let ctype = crate::media::content_type(&file_path).to_string();
+    let len = file.metadata()?.len();
     if web && ctype.starts_with("text/html") {
-        // Pages are small, and the shim changes their length, so they're sent whole.
-        let mut html = vec![];
-        file.read_to_end(&mut html)?;
-        let body = inject_shim(&html);
+        // The script always adds the same number of bytes. Only the prefix has to be
+        // buffered to place it, even for pages containing large inline assets.
+        let size = len + WEB_SHIM.len() as u64;
         respond(
             &mut out,
             "200 OK",
-            &[("Content-Type", ctype), ("Content-Length", body.len().to_string()), ("Cache-Control", "no-cache".into())],
+            &[("Content-Type", ctype), ("Content-Length", size.to_string()), ("Cache-Control", "no-cache".into())],
         )?;
         if method == "GET" {
-            out.write_all(&body)?;
+            write_page(file, &mut out, len)?;
         }
         return Ok(());
     }
-    let len = file.metadata()?.len();
     let (status, start, end) = match range.as_deref() {
         Some(r) => match crate::media::parse_range(r, len) {
             Some((s, e)) => ("206 Partial Content", s, e),
@@ -247,11 +247,15 @@ mod tests {
     use super::*;
 
     fn get(base: &str, path: &str, range: Option<&str>) -> (String, Vec<u8>) {
+        request("GET", base, path, range)
+    }
+
+    fn request(method: &str, base: &str, path: &str, range: Option<&str>) -> (String, Vec<u8>) {
         let url = format!("{base}{path}");
         let rest = url.strip_prefix("http://").unwrap();
         let (host, p) = rest.split_once('/').unwrap();
         let mut s = TcpStream::connect(host).unwrap();
-        let mut req = format!("GET /{p} HTTP/1.1\r\nHost: {host}\r\n");
+        let mut req = format!("{method} /{p} HTTP/1.1\r\nHost: {host}\r\n");
         if let Some(r) = range {
             req.push_str(&format!("Range: {r}\r\n"));
         }
@@ -305,6 +309,10 @@ mod tests {
 
         let (head, body) = get(&web, &format!("{id}/web/index.html"), None);
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+        let (only_head, empty) = request("HEAD", &web, &format!("{id}/web/index.html"), None);
+        assert_eq!(head, only_head);
+        assert!(empty.is_empty());
+        assert!(head.contains(&format!("Content-Length: {}", body.len())));
         let body = String::from_utf8(body).unwrap();
         assert!(body.starts_with("<!doctype html><html><head><script>"), "{body}");
         assert!(body.ends_with("</script><title>t</title></head></html>"));
@@ -321,9 +329,16 @@ mod tests {
 
     #[test]
     fn shim_goes_into_the_head() {
-        let s = |h: &str| String::from_utf8(inject_shim(h.as_bytes())).unwrap();
+        let s = |h: &str| {
+            let mut out = vec![];
+            write_page(h.as_bytes(), &mut out, h.len() as u64).unwrap();
+            String::from_utf8(out).unwrap()
+        };
         assert!(s("<HTML><HEAD lang=x>").starts_with("<HTML><HEAD lang=x><script>"));
         assert!(s("<html><body>").starts_with("<html><script>"));
         assert!(s("<canvas></canvas>").starts_with("<script>"));
+        assert_eq!(s(""), WEB_SHIM);
+        let inline = "x".repeat(HTML_PREFIX as usize * 4);
+        assert_eq!(s(&format!("<head>{inline}")), format!("<head>{WEB_SHIM}{inline}"));
     }
 }
