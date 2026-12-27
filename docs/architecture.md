@@ -16,8 +16,9 @@ The engine takes a shared configuration snapshot and looks up only the items ass
 displays. It skips checks for moving wallpapers when every display uses a native image. A single
 window scan checks coverage across the active displays. Changes to pause or display status send a
 small `playback` event to the library window. The `transfers` event carries Steam download and
-conversion progress. Snapshot sequence numbers let the window preserve newer partial updates
-when a full library snapshot arrives late.
+conversion progress. The `config` event carries settings, assignments, rotation lists and the
+UI language without resending wallpaper metadata. Snapshot sequence numbers let the window
+preserve newer partial updates when a full library snapshot arrives late.
 
 ## Library window
 

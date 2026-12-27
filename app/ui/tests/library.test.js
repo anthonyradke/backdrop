@@ -15,7 +15,8 @@ function fixture() {
     document: { querySelector() {}, addEventListener() {} },
     addEventListener() {},
   });
-  const lib = vm.runInContext("({ S, library, shownEntries, heroItem, pickRange, pickedIds, prunePicks, tileWindow, tileHtml })", ctx);
+  const lib = vm.runInContext(`({ S, library, shownEntries, heroItem, pickRange, pickedIds, prunePicks,
+    tileWindow, tileHtml, acceptState, acceptPart, setConfig })`, ctx);
   lib.S.state = {
     items: [
       { id: "a", name: "Night 10", size: 12, kind: "video", codec: "h264", width: 3840, height: 2160, added: 30 },
@@ -73,6 +74,55 @@ test("pause updates live badges without re-filtering results", () => {
   assert.equal(index.live.get("a")[0].status, "paused");
   assert.equal(index.setDisplays(paused.map((d) => ({ ...d, name: "Renamed" }))), true);
   assert.notEqual(index.results(S), before);
+});
+
+test("configuration changes reuse search and ordering and refresh only affected rotation lists", () => {
+  const { S, library, shownEntries, setConfig, ids, prunePicks } = fixture();
+  S.query = "night";
+  S.filter = "rotation";
+  const index = library();
+  const rows = shownEntries();
+  const text = index.text;
+  const before = index.rotation;
+  assert.deepEqual(ids(), ["c", "a"]);
+  assert.equal(index.displayPool("one").size, 0);
+  setConfig({ config: { rotation: { pool: [...S.state.config.rotation.pool], displayPools: { one: ["a"] } } } });
+  assert.equal(library(), index);
+  assert.equal(index.rotation, before);
+  assert.equal(shownEntries(), rows);
+  assert.ok(index.displayPool("one").has("a"));
+  S.picked.add("c");
+  setConfig({ config: { rotation: { pool: ["a", "a", "deleted"] } } });
+  prunePicks();
+  assert.equal(index.displayPool("one").size, 0);
+  assert.equal(index.counts.rotation, 1);
+  assert.equal(index.text, text);
+  assert.equal(S.picked.size, 0);
+  assert.deepEqual(ids(), ["a"]);
+  setConfig({ lang: "de", config: S.state.config });
+  assert.notEqual(library(), index, "changing language invalidates translated search labels");
+});
+
+test("settings survive early delivery, late full snapshots and unrelated playback changes", () => {
+  const { S, acceptPart, acceptState, setConfig } = fixture();
+  const base = S.state;
+  S.state = null;
+  const settings = (revision, pool) => ({ revision, lang: "en", config: { rotation: { pool } } });
+  assert.equal(acceptPart("config", settings(4, ["d"])), false);
+  assert.ok(acceptState({ ...base, revision: 1 }));
+  assert.deepEqual(S.state.config.rotation.pool, ["d"]);
+  const next = settings(7, ["a"]);
+  assert.ok(acceptPart("config", next));
+  setConfig(next);
+  assert.equal(acceptPart("config", settings(6, ["c"])), false);
+  assert.ok(acceptPart("playback", { revision: 8, paused: true, displays: [] }));
+  assert.ok(acceptState({ ...base, revision: 5, items: base.items.slice(0, 2) }));
+  assert.equal(S.state.items.length, 2);
+  assert.deepEqual(S.state.config.rotation.pool, ["a"]);
+  assert.equal(S.state.paused, true);
+  assert.ok(acceptState({ ...base, ...settings(9, ["b"]) }));
+  assert.equal(acceptPart("config", settings(8, [])), false);
+  assert.deepEqual(S.state.config.rotation.pool, ["b"]);
 });
 
 test("name, size, resolution and date sort leave the original item order intact", () => {

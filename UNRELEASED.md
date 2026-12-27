@@ -26,4 +26,5 @@ this list into the release notes and empties it for the next batch.
 - Apply daily schedules after sleep and skip unavailable or unsupported wallpapers during rotation and scheduling.
 - Resolve scheduled changes before startup, wake and timer rotation to avoid switching wallpapers twice.
 - Bring the library forward when Backdrop is launched again, including while it is still starting in the tray.
+- Change settings, assignments and rotation lists without reloading the library.
 

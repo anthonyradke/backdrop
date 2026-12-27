@@ -1487,9 +1487,24 @@ function setLang(lang) {
   translateStatic();
 }
 
-// A full snapshot can take longer to deliver than a later status or progress event.
+// A full snapshot can take longer to deliver than a later settings, status or progress event.
 // Keep the latest partial views until a newer full snapshot covers them.
-let latestPlayback, latestTransfers;
+const latestParts = {};
+function acceptPart(kind, payload) {
+  if (payload.revision < S.state?.revision || payload.revision < latestParts[kind]?.revision) return false;
+  latestParts[kind] = payload;
+  return !!S.state;
+}
+
+function setConfig({ config, lang }) {
+  // Translated labels are part of the search text and the name sort uses the UI locale.
+  if (lang !== S.state.lang) libraryIndex = null;
+  if (lang !== S.state.lang || config.span !== S.state.config.span) navState = null;
+  S.state.config = config;
+  S.state.lang = lang;
+  if (libraryIndex?.state === S.state) libraryIndex.setRotation(config.rotation);
+}
+
 function setPlayback({ paused, displays }) {
   S.state.paused = paused;
   S.state.displays = displays;
@@ -1500,20 +1515,27 @@ function setTransfers({ converting, downloads }) {
   S.state.workshop.progress = downloads;
 }
 
+const stateParts = { config: setConfig, playback: setPlayback, transfers: setTransfers };
 function acceptState(state) {
   if (state.revision < S.state?.revision) return false;
   S.state = state;
-  if (latestPlayback?.revision > state.revision) setPlayback(latestPlayback);
-  else latestPlayback = null;
-  if (latestTransfers?.revision > state.revision) setTransfers(latestTransfers);
-  else latestTransfers = null;
+  for (const [kind, apply] of Object.entries(stateParts)) {
+    if (latestParts[kind]?.revision > state.revision) apply(latestParts[kind]);
+    else latestParts[kind] = null;
+  }
   return true;
 }
 
+listen("config", ({ payload }) => {
+  if (!acceptPart("config", payload)) return;
+  setConfig(payload);
+  setLang(S.state.lang);
+  prunePicks();
+  render();
+});
+
 listen("transfers", ({ payload }) => {
-  if (payload.revision < S.state?.revision || payload.revision < latestTransfers?.revision) return;
-  latestTransfers = payload;
-  if (!S.state) return;
+  if (!acceptPart("transfers", payload)) return;
   const before = S.state.converting;
   setTransfers(payload);
   if (S.tab === "workshop") {
@@ -1527,9 +1549,7 @@ listen("transfers", ({ payload }) => {
 });
 
 listen("playback", ({ payload }) => {
-  if (payload.revision < S.state?.revision || payload.revision < latestPlayback?.revision) return;
-  latestPlayback = payload;
-  if (!S.state) return;
+  if (!acceptPart("playback", payload)) return;
   const changed = library().setDisplays(payload.displays);
   setPlayback(payload);
   if (!changed && S.tab !== "displays") {

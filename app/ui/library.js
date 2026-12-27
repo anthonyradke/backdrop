@@ -13,17 +13,26 @@ class LibraryIndex {
   constructor(state) {
     this.state = state;
     this.byId = new Map();
-    this.rotation = new Set(state.config.rotation.pool);
     this.displayPools = new Map();
     this.counts = Object.fromEntries(Object.keys(LIBRARY_FILTERS).map((key) => [key, 0]));
     this.counts.all = state.items.length;
     for (const item of state.items) {
       this.byId.set(item.id, item);
       this.counts[item.kind]++;
-      if (this.rotation.has(item.id)) this.counts.rotation++;
     }
+    this.setRotation(state.config.rotation);
     this.setDisplays(state.displays);
     this.newest = [...state.items].sort((a, b) => b.added - a.added || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  }
+
+  setRotation({ pool }) {
+    this.displayPools.clear();
+    if (this.pool?.length === pool.length && pool.every((id, i) => id === this.pool[i])) return;
+    this.pool = pool;
+    this.rotation = new Set(pool);
+    this.counts.rotation = 0;
+    for (const id of this.rotation) if (this.byId.has(id)) this.counts.rotation++;
+    if (this.last?.filter === "rotation") this.last = null;
   }
 
   setDisplays(displays) {
@@ -138,8 +147,10 @@ class LibraryGrid {
   }
 
   update(items, hero, reset) {
-    const sameTiles = this.items === items && this.picking === S.picking && this.live === library().live;
-    this.live = library().live;
+    const { live, rotation } = library();
+    const sameTiles = this.items === items && this.picking === S.picking && this.live === live && this.rotation === rotation;
+    this.live = live;
+    this.rotation = rotation;
     this.items = items;
     this.hero = hero;
     this.picking = S.picking;

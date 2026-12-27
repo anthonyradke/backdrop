@@ -189,6 +189,13 @@ fn next_revision() -> u64 {
 }
 
 #[derive(Serialize, Clone)]
+struct ConfigView {
+    revision: u64,
+    config: Arc<Config>,
+    lang: &'static str,
+}
+
+#[derive(Serialize, Clone)]
 struct PlaybackView {
     revision: u64,
     displays: Vec<DisplayView>,
@@ -261,7 +268,14 @@ impl Core {
     pub fn update_config(&self, f: impl FnOnce(&mut Config)) {
         self.edit_config(f);
         self.poke();
-        self.emit_state();
+        // Settings, assignments and rotation edits don't change the library. The engine
+        // sends the resulting display status separately once it applies the change.
+        if self.app.get_webview_window("main").is_some() {
+            let revision = next_revision();
+            let config = self.config.lock().unwrap().clone();
+            let view = ConfigView { revision, lang: ui_language(&config.language), config };
+            let _ = self.app.emit_to("main", "config", view);
+        }
     }
 
     pub fn set_paused(&self, paused: bool) {

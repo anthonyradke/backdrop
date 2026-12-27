@@ -55,7 +55,7 @@ try {
           if (name === "rename_item") window.fixture.renames.push(args);
           if (name === "update_settings") {
             state.config = { ...state.config, ...args.patch };
-            events.state({ payload: { ...state } });
+            events.config({ payload: { config: state.config, lang: state.lang } });
           }
           return null;
         },
@@ -96,7 +96,13 @@ try {
       if (events.playback) events.playback({ payload: { paused, displays } });
       else events.state({ payload: { ...state, paused, displays, items: state.items.slice() } });
     });
-    return { tiles, medianMs: { select, progress, search, refresh, playback } };
+    const setting = sample((i) => {
+      const rotation = { ...state.config.rotation, pool: state.config.rotation.pool.slice() };
+      const config = { ...state.config, rotation, muted: Boolean(i % 2) };
+      if (events.config) events.config({ payload: { config, lang: state.lang } });
+      else events.state({ payload: { ...state, config, items: state.items.slice() } });
+    });
+    return { tiles, medianMs: { select, progress, search, refresh, playback, setting } };
   }, runs);
   console.log(JSON.stringify({ browser: browser.version(), count, runs, ...report }, null, 2));
   assert.deepEqual(errors, []);
@@ -110,7 +116,7 @@ try {
     assert.ok(report.tiles < 50);
     assert.equal(await first.getAttribute("data-id"), id(0));
     await first.click();
-    // Full events can finish serializing after a later pause or conversion update.
+    // Full events can finish serializing after a later pause, setting or conversion update.
     await page.evaluate(() => {
       const { state, events } = window.fixture;
       const items = state.items.slice();
@@ -119,11 +125,16 @@ try {
       events.state({ payload: snapshot(1) });
       events.playback({ payload: { revision: 5, paused: true, displays: state.displays.map((d) => ({ ...d, status: "paused" })) } });
       events.transfers({ payload: { revision: 6, converting: { [items[0].id]: 73 }, downloads: {} } });
+      const config = { ...state.config, rotation: { pool: [items[1].id] } };
+      events.config({ payload: { revision: 7, config, lang: state.lang } });
       events.state({ payload: snapshot(2) });
+      events.config({ payload: { revision: 3, config: state.config, lang: state.lang } });
       events.playback({ payload: { revision: 3, paused: false, displays: state.displays } });
       events.transfers({ payload: { revision: 4, converting: {}, downloads: {} } });
     });
     assert.equal(await first.locator(".dot.paused").count(), 1);
+    assert.equal(await first.locator(".t-meta [title]").count(), 0);
+    assert.equal(await grid.locator(".tile").nth(1).locator(".t-meta [title]").count(), 1);
     assert.equal(await page.locator("#live .dot.paused").count(), 1);
     assert.match(await page.locator(".side .warn").textContent(), /73%/);
     await page.evaluate(() => {
@@ -132,6 +143,7 @@ try {
       events.state({ payload: { ...state, revision: 7, items: [] } });
     });
     assert.equal(await first.locator(".dot.playing").count(), 1);
+    assert.equal(await first.locator(".t-meta [title]").count(), 1);
     assert.equal(await page.locator(".side .warn").count(), 0);
     for (const status of ["paused", "playing"]) {
       await page.evaluate((status) => {
@@ -223,8 +235,8 @@ try {
     assert.equal(await page.locator(".side-title").textContent(), "3 selected");
     await page.evaluate(() => {
       const { state, events } = window.fixture;
-      state.config.rotation.pool.shift();
-      events.state({ payload: { ...state } });
+      state.config = { ...state.config, rotation: { ...state.config.rotation, pool: state.config.rotation.pool.slice(1) } };
+      events.config({ payload: { config: state.config, lang: state.lang } });
     });
     assert.equal(await page.locator(".side-title").textContent(), "2 selected");
     await page.evaluate(() => {
@@ -268,7 +280,7 @@ try {
       await page.setViewportSize({ width, height });
       await page.evaluate((lang) => {
         const { state, events } = window.fixture;
-        events.state({ payload: { ...state, lang } });
+        events.config({ payload: { config: state.config, lang } });
       }, lang);
       await wrap.evaluate((el) => { el.scrollTop = el.scrollHeight; });
       await page.waitForFunction((id) => document.querySelector(".grid .tile:last-child")?.dataset.id === id, id(count - 1));
