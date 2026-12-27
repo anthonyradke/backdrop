@@ -230,7 +230,7 @@ pub fn start(app: &AppHandle, id: &str) -> Result<(), String> {
     let child = Arc::new(Mutex::new(child));
     RUNNING.lock().unwrap().push(child.clone());
     set_progress(id, Some(0));
-    core.emit_state();
+    core.emit_transfers();
     log(format!("converting {id} ({}) to H.264", item.codec.as_deref().unwrap_or("?")));
 
     // The banner (on stderr) has the length; the progress lines (stdout) have how far along it is.
@@ -262,7 +262,7 @@ pub fn start(app: &AppHandle, id: &str) -> Result<(), String> {
             if pct != shown {
                 shown = pct;
                 set_progress(&id, Some(pct));
-                core.emit_state();
+                core.emit_transfers();
             }
         }
         // Polled rather than waited on, so stop_all can take the lock to kill it.

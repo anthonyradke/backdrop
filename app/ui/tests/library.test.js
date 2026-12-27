@@ -47,6 +47,34 @@ test("library order and counts are cached per snapshot and count each wallpaper 
   assert.deepEqual(ids(), ["d"]);
 });
 
+test("display events refresh the live filter without rebuilding the library", () => {
+  const { S, library, ids, prunePicks } = fixture();
+  const index = library();
+  S.filter = "live";
+  assert.deepEqual(ids(), ["a"]);
+  S.picked.add("a");
+  index.setDisplays([{ item: "c" }, { item: "c" }, { item: "stale" }]);
+  prunePicks();
+  assert.equal(library(), index);
+  assert.deepEqual(ids(), ["c"]);
+  assert.equal(index.counts.live, 1);
+  assert.equal(index.live.get("c").length, 2);
+  assert.equal(S.picked.size, 0);
+});
+
+test("pause updates live badges without re-filtering results", () => {
+  const { S, library } = fixture();
+  const index = library();
+  S.filter = "live";
+  const before = index.results(S);
+  const paused = S.state.displays.map((d) => ({ ...d, status: "paused" }));
+  assert.equal(index.setDisplays(paused), false);
+  assert.equal(index.results(S), before);
+  assert.equal(index.live.get("a")[0].status, "paused");
+  assert.equal(index.setDisplays(paused.map((d) => ({ ...d, name: "Renamed" }))), true);
+  assert.notEqual(index.results(S), before);
+});
+
 test("name, size, resolution and date sort leave the original item order intact", () => {
   const { S, ids } = fixture();
   S.sort = "name";
@@ -100,14 +128,17 @@ test("saving a preview updates resolution search and sort without rebuilding the
 test("range selection follows sort order and excludes items hidden by a later state update", () => {
   const { S, pickRange, pickedIds, prunePicks, heroItem } = fixture();
   S.sort = "size";
+  S.anchor = "a";
   pickRange("a", "b");
   assert.deepEqual([...pickedIds()], ["b", "c", "a"]);
   S.filter = "rotation";
   prunePicks();
+  assert.equal(S.anchor, "a");
   assert.deepEqual([...S.picked], ["c", "a"]);
   S.state = { ...S.state, config: { rotation: { pool: ["c"] } } };
   assert.deepEqual([...pickedIds()], ["c"]);
   prunePicks();
+  assert.equal(S.anchor, null);
   assert.deepEqual([...S.picked], ["c"]);
   S.sel = "a";
   assert.equal(heroItem().id, "c");

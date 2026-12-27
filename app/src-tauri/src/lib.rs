@@ -23,7 +23,7 @@ use serde_json::value::RawValue;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
@@ -179,9 +179,31 @@ pub fn translate_tray(app: &AppHandle) {
     refresh_tray_update(app);
 }
 
+// Serialization and delivery can finish out of order on different worker threads.
+// Number each snapshot before reading the fields it covers.
+fn next_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Serialize, Clone)]
+struct PlaybackView {
+    revision: u64,
+    displays: Vec<DisplayView>,
+    paused: bool,
+}
+
+#[derive(Serialize, Clone)]
+struct TransferView {
+    revision: u64,
+    converting: HashMap<String, u8>,
+    downloads: HashMap<String, [u64; 2]>,
+}
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct StateView {
+    revision: u64,
     config: Arc<Config>,
     displays: Vec<DisplayView>,
     items: ItemViews,
@@ -246,10 +268,35 @@ impl Core {
             let _ = t.pause.set_checked(paused);
         }
         self.poke();
-        self.emit_state();
+        self.emit_playback();
+    }
+
+    /// Cover, focus and lock changes only affect the current displays. Keep the library
+    /// out of these events, even when it contains thousands of wallpapers.
+    pub fn emit_playback(&self) {
+        if self.app.get_webview_window("main").is_some() {
+            let view = PlaybackView {
+                revision: next_revision(),
+                displays: self.displays.lock().unwrap().clone(),
+                paused: self.manual_pause.load(Ordering::Relaxed),
+            };
+            let _ = self.app.emit_to("main", "playback", view);
+        }
+    }
+
+    pub fn emit_transfers(&self) {
+        if self.app.get_webview_window("main").is_some() {
+            let view = TransferView {
+                revision: next_revision(),
+                converting: transcode::progress(),
+                downloads: steamapi::progress(),
+            };
+            let _ = self.app.emit_to("main", "transfers", view);
+        }
     }
 
     pub fn state_view(&self) -> StateView {
+        let revision = next_revision();
         let Views { items, in_library } = self.library.lock().unwrap().views();
         let config = self.config.lock().unwrap().clone();
         let (pending, hidden) = {
@@ -257,6 +304,7 @@ impl Core {
             (ws.pending().to_vec(), ws.hidden().clone())
         };
         StateView {
+            revision,
             lang: ui_language(&config.language),
             ffmpeg: transcode::ffmpeg().is_some(),
             ffmpeg_installing: transcode::installing(),

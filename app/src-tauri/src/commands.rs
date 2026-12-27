@@ -7,7 +7,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_dialog::DialogExt;
@@ -27,27 +27,37 @@ pub struct ImportResult {
 async fn import_all(app: &AppHandle, paths: Vec<PathBuf>) -> ImportResult {
     let mut res = ImportResult { ids: vec![], errors: vec![] };
     let core = app.state::<Core>();
-    let mut last = Instant::now();
-    let mut pending = false;
+    let mut pending: Option<Instant> = None;
     for path in paths {
         let a = app.clone();
-        let out = tauri::async_runtime::spawn_blocking(move || library::import_into(&a.state::<Core>(), &path, false, |_, _| {})).await;
+        let mut job = tauri::async_runtime::spawn_blocking(move || library::import_into(&a.state::<Core>(), &path, false, |_, _| {}));
+        // A slow video after a batch of tiny images shouldn't hide the completed imports.
+        let out = if let Some(due) = pending {
+            match tokio::time::timeout(due.saturating_duration_since(Instant::now()), &mut job).await {
+                Ok(out) => out,
+                Err(_) => {
+                    core.emit_state();
+                    pending = None;
+                    job.await
+                }
+            }
+        } else {
+            job.await
+        };
         match out {
             Ok(Ok(item)) => {
                 res.ids.push(item.id);
-                // Keep long imports visible without sending a growing library for every file.
-                pending = true;
-                if last.elapsed().as_millis() >= 200 {
-                    core.emit_state();
-                    last = Instant::now();
-                    pending = false;
-                }
+                pending.get_or_insert_with(|| Instant::now() + Duration::from_millis(200));
             }
             Ok(Err(e)) => res.errors.push(e.to_string()),
             Err(e) => res.errors.push(e.to_string()),
         }
+        if pending.is_some_and(|due| Instant::now() >= due) {
+            core.emit_state();
+            pending = None;
+        }
     }
-    if pending {
+    if pending.is_some() {
         core.emit_state();
     }
     if !res.errors.is_empty() {
@@ -64,7 +74,13 @@ pub async fn import_paths(app: AppHandle, paths: Vec<String>) -> Result<ImportRe
 /// Opens the system file picker (or folder picker, for HTML wallpapers) and imports the choice.
 #[tauri::command]
 pub async fn pick_files(app: AppHandle, folder: bool) -> Result<ImportResult, String> {
-    let picked: Vec<PathBuf> = if folder {
+    let picker = app.clone();
+    let picked = tauri::async_runtime::spawn_blocking(move || pick_paths(&picker, folder)).await.map_err(|e| e.to_string())?;
+    Ok(import_all(&app, picked).await)
+}
+
+fn pick_paths(app: &AppHandle, folder: bool) -> Vec<PathBuf> {
+    if folder {
         app.dialog()
             .file()
             .set_title("Choose a folder with an index.html")
@@ -84,8 +100,7 @@ pub async fn pick_files(app: AppHandle, folder: bool) -> Result<ImportResult, St
             .into_iter()
             .filter_map(|p| p.into_path().ok())
             .collect()
-    };
-    Ok(import_all(&app, picked).await)
+    }
 }
 
 /// Stores a thumbnail the library window rendered (JPEG as base64 or a data URL), optionally the
@@ -395,7 +410,7 @@ pub async fn running_apps() -> Result<Vec<String>, String> {
 }
 
 /// Converts a video WebView2 can't play to H.264 with FFmpeg (transcode.rs). Returns once it has
-/// started; progress comes with the state.
+/// started; progress arrives in transfer events.
 #[tauri::command]
 pub fn convert_video(app: AppHandle, id: String) -> Result<(), String> {
     crate::transcode::start(&app, &id)

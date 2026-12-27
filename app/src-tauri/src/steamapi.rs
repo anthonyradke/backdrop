@@ -129,7 +129,7 @@ pub fn download(app: &AppHandle, id: &str) -> Result<(), String> {
             match parse(&line) {
                 Line::Progress(done, total) => {
                     set_progress(&id, Some([done, total]));
-                    app.state::<Core>().emit_state();
+                    app.state::<Core>().emit_transfers();
                 }
                 Line::Installed => log(format!("workshop item {id}: Steam finished downloading")),
                 Line::Error(e) => log(format!("workshop item {id}: {e}")),
@@ -140,7 +140,7 @@ pub fn download(app: &AppHandle, id: &str) -> Result<(), String> {
         // The helper exited. Steam keeps the subscription either way, and the sync loop takes the
         // item from Steam's folder whenever it's complete.
         set_progress(&id, None);
-        app.state::<Core>().emit_state();
+        app.state::<Core>().emit_transfers();
     });
     Ok(())
 }

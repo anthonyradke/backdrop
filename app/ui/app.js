@@ -156,7 +156,6 @@ function library() {
   return libraryIndex;
 }
 const entries = () => library().newest;
-const displayPool = (key) => S.state?.config.rotation.displayPools?.[key] ?? [];
 // Each display's own rotation list only matters with a different wallpaper on each display.
 const perDisplayLists = () => S.state.displays.length > 1 && S.state.config.rotation.perDisplay && !spanned();
 const inRotation = (id) => library().rotation.has(id);
@@ -177,11 +176,33 @@ function liveOn(id) {
 const thumbQueue = new Set(), thumbFailed = new Set();
 let thumbBusy = null;
 
+function needsPreview(item) {
+  return (!item.thumb || !item.poster) && item.kind !== "web" && (item.kind !== "scene" || item.preview);
+}
+
+// The library folder can be edited outside Backdrop. If a cached preview disappears,
+// regenerate that pair once without rechecking every file on each state update.
+document.addEventListener("error", ({ target }) => {
+  if (target.tagName !== "IMG" || !S.state) return;
+  const src = target.getAttribute("src");
+  if (!src?.startsWith(MEDIA)) return;
+  const match = src.slice(MEDIA.length).match(/^([a-f0-9]{16})\/(thumb|poster)\.jpg\?v=0$/);
+  if (!match) return;
+  const [, id, kind] = match;
+  const it = library().byId.get(id);
+  if (!it || S.thumbVer[id] || thumbBusy === id || thumbFailed.has(id)) return;
+  it[kind] = false;
+  if (needsPreview(it)) {
+    thumbQueue.add(id);
+    pumpThumbs();
+  }
+}, true);
+
 function queueThumbs() {
   thumbQueue.clear();
   for (const id of thumbFailed) if (!library().byId.has(id)) thumbFailed.delete(id);
   for (const it of S.state.items) {
-    if (it.poster || it.kind === "web" || (it.kind === "scene" && !it.preview)) continue;
+    if (!needsPreview(it)) continue;
     if (it.id !== thumbBusy && !thumbFailed.has(it.id)) thumbQueue.add(it.id);
   }
   pumpThumbs();
@@ -192,7 +213,7 @@ async function pumpThumbs() {
   for (const id of thumbQueue) {
     thumbQueue.delete(id);
     const it = library().byId.get(id);
-    if (!it || it.poster) continue;
+    if (!it || !needsPreview(it)) continue;
     thumbBusy = id;
     try {
       const src = (it.kind === "video" ? videoUrl : mediaUrl)(`${id}/${it.kind === "scene" ? it.preview : it.file}`);
@@ -206,6 +227,7 @@ async function pumpThumbs() {
       await invoke("save_thumb", { id, data, poster, ...known });
       if (!library().previewSaved(id, known.width, known.height)) continue;
       S.thumbVer[id] = Date.now();
+      if (liveOn(id).length) renderNav();
       const visible = libraryGrid?.grid.querySelector(`[data-id="${id}"]`);
       if (visible) libraryGrid.draw(true);
       if ((S.tab === "library" && (S.query || S.sort === "pixels" || S.picking || heroItem()?.id === id))
@@ -361,7 +383,19 @@ const actions = {
     const id = el.dataset.id;
     if (ev?.shiftKey && S.anchor) pickRange(S.anchor, id);
     else if (S.picking || ev?.ctrlKey || ev?.metaKey) { S.picking = true; togglePick(id); S.anchor = id; }
-    else { S.sel = id; S.preview = null; S.anchor = id; }
+    else {
+      // Ordinary clicks only affect the old and new tiles and the inspector.
+      const changed = libraryGrid?.hero !== id || S.preview;
+      S.sel = S.anchor = id;
+      S.preview = null;
+      if (!changed) return;
+      const side = $("#page .side");
+      if (side && libraryGrid) {
+        libraryGrid.select(el);
+        side.outerHTML = sideHtml(library().byId.get(id));
+        return;
+      }
+    }
     render();
   },
   pickMode: () => { if (S.picking) leavePicking(); else S.picking = true; render(); },
@@ -393,7 +427,9 @@ const actions = {
   },
   setSpan: (el) => call("span_wallpaper", { id: el.dataset.id }),
   rotation: (el) => call("set_in_rotation", { ids: [el.dataset.id], on: !inRotation(el.dataset.id) }),
-  displayRotation: (el) => call("set_in_display_rotation", { ids: [el.dataset.id], display: el.dataset.display, on: !displayPool(el.dataset.display).includes(el.dataset.id) }),
+  displayRotation: (el) => call("set_in_display_rotation", {
+    ids: el.dataset.id ? [el.dataset.id] : pickedIds(), display: el.dataset.display, on: el.dataset.on === "1",
+  }),
   schedAdd: () => {
     const sel = heroItem()?.id ?? S.state.items[0]?.id;
     if (!sel) return;
@@ -541,7 +577,11 @@ document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape" && S.picking) { leavePicking(); render(); }
     else if (ev.key === "Escape" && S.sel) { S.sel = null; S.preview = null; render(); }
     else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "a") { ev.preventDefault(); actions.pickAll(); }
-    else if (ev.key === "Delete" && !ev.repeat) actions[S.picking ? "pickDelete" : "remove"]({ dataset: { id: heroItem()?.id } }).catch(() => {});
+    else if (ev.key === "Delete" && !ev.repeat) {
+      const focused = ev.target.closest?.("[data-library-grid] .tile");
+      if (S.picking) actions.pickDelete().catch(() => {});
+      else actions.remove(focused ?? { dataset: { id: heroItem()?.id } }).catch(() => {});
+    }
   }
 });
 
@@ -584,6 +624,10 @@ function renderNav() {
   const tabs = [["library", tr("Library"), ICON.library], ["workshop", tr("Workshop"), ICON.workshop], ["displays", tr("Displays"), ICON.monitor], ["settings", tr("Settings"), ICON.settings]];
   morph($("#tabs"), tabs.map(([k, t, icon]) => `<button class="nav-tab press ${S.tab === k ? "on" : ""}" data-act="tab" data-tab="${k}" aria-label="${esc(t)}">${icon}<span>${t}</span>${counts[k] ? `<span class="n tnum">${counts[k]}</span>` : ""}</button>`).join(""));
 
+  renderScreens();
+}
+
+function renderScreens() {
   const ds = S.state.displays;
   const { byId } = library();
   $("#screens-label").textContent = ds.length ? (spanned() ? tr("Spanning all displays") : ds.length > 1 ? tr("Displays") : tr("Now showing")) : "";
@@ -671,7 +715,6 @@ const shownEntries = () => library().results(S);
 
 function changeLibrary(patch) {
   Object.assign(S, patch);
-  S.anchor = null;
   S.preview = null;
   prunePicks();
   render(true);
@@ -710,6 +753,7 @@ function leavePicking() {
 // Ticks stay on what's shown: a filter or search that hides a ticked wallpaper unticks it, so
 // Delete never takes wallpapers the grid isn't showing.
 function prunePicks() {
+  if (S.anchor && !shownEntries().includes(library().byId.get(S.anchor))) S.anchor = null;
   if (!S.picked.size) return;
   const shown = new Set(shownEntries().map((e) => e.id));
   for (const id of S.picked) if (!shown.has(id)) S.picked.delete(id);
@@ -745,7 +789,7 @@ function tileHtml(e, sel) {
   return `<button class="tile ${sel && !S.picking ? "sel" : ""} ${picked ? "picked" : ""}" data-act="select" data-id="${e.id}" data-key="t-${e.id}" ${S.picking ? `aria-pressed="${picked}"` : ""}>
     <div class="thumb">
       ${t ? `<img src="${esc(t)}" loading="lazy" draggable="false" onerror="this.remove()">` : placeholder(e)}
-      ${live.length ? `<span class="pill tl"><span class="dot ${live[0].status}"></span>${live.length > 1 ? esc(tr("{n} displays", { n: live.length })) : esc(live[0].name)}</span>` : ""}
+      ${live.length ? `<span class="pill tl"><span class="dot ${live[0].status}" data-live-id="${e.id}"></span>${live.length > 1 ? esc(tr("{n} displays", { n: live.length })) : esc(live[0].name)}</span>` : ""}
       ${res ? `<span class="pill br">${res}</span>` : ""}
       ${e.cost?.level === "heavy" ? `<span class="pill bl heavy" title="${esc(costText(e))}">${tr("Heavy")}</span>` : ""}
       ${S.picking ? `<span class="check">${ICON.check}</span>` : ""}
@@ -794,7 +838,7 @@ function sideHtml(e) {
   const multi = displays.length > 1;
   const playTitle = previewing ? tr("Stop preview") : tr("Preview");
 
-  return `<aside class="side" data-key="side">
+  return `<aside class="side" data-key="side-${e.id}">
     <div class="side-scroll">
       <div class="side-media" data-key="sm-${e.id}">
         ${src ? `<img src="${esc(src)}" draggable="false" onerror="this.remove()">` : placeholder(e)}
@@ -802,7 +846,7 @@ function sideHtml(e) {
         ${canPreview ? `<button class="btn sm icon press side-play" data-act="preview" data-id="${e.id}" title="${esc(playTitle)}" aria-label="${esc(playTitle)}">${previewing ? ICON.stop : ICON.play}</button>` : ""}
       </div>
       <div class="side-status">${live.length
-        ? `<span class="dot ${live[0].status}"></span>${esc(spanned() === e.id ? tr("Spanning all displays") : tr("Showing on {names}", { names: live.map((d) => d.name).join(", ") }))}`
+        ? `<span class="dot ${live[0].status}" data-live-id="${e.id}"></span>${esc(spanned() === e.id ? tr("Spanning all displays") : tr("Showing on {names}", { names: live.map((d) => d.name).join(", ") }))}`
         : `<span class="dot"></span>${tr("Not on a display")}`}</div>
       <input class="name-in" data-id="${e.id}" data-orig="${esc(e.name)}" value="${esc(e.name)}" spellcheck="false" title="${esc(tr("Rename"))}">
       ${cantPlayHere(e) ? convertHtml(e) : ""}
@@ -814,8 +858,7 @@ function sideHtml(e) {
       <div class="group">
         <div class="card"><div class="row"><div class="what">${tr("In rotation")}<div class="hint">${tr("Rotation picks from these. Set the timer in Settings.")}</div></div>
           <button class="sw press ${rot ? "on" : ""}" data-act="rotation" data-id="${e.id}" role="switch" aria-checked="${rot}" aria-label="${esc(tr("In rotation"))}"></button></div>
-        ${perDisplayLists() ? `<div class="row"><div class="what">${tr("Only on")}<div class="hint">${tr("A display with its own list rotates through that instead.")}</div>
-          <div class="where">${displays.map((d) => { const own = displayPool(d.key).includes(e.id); return `<button class="btn sm press ${own ? "on" : ""}" data-act="displayRotation" data-id="${e.id}" data-display="${esc(d.key)}" aria-pressed="${own}">${esc(d.name)}</button>`; }).join("")}</div></div></div>` : ""}</div>
+        ${perDisplayLists() ? displayRotationRow([e]) : ""}</div>
       </div>
       ${propsHtml(e)}
       <div class="group">
@@ -948,6 +991,22 @@ function setProp(id, key, value) {
   return call("set_item_properties", { id, values: { [key]: value } });
 }
 
+// A mixed list adds the missing items. A second click takes the selection back out.
+function displayRotationRow(items) {
+  const buttons = S.state.displays.map((d) => {
+    const pool = library().displayPool(d.key);
+    const count = items.reduce((n, e) => n + Number(pool.has(e.id)), 0);
+    const all = count === items.length;
+    const label = esc(`${tr(all ? "Take out of rotation" : "Add to rotation")} · ${d.name}`);
+    return `<button class="btn sm press ${all ? "on" : ""}" data-act="displayRotation" data-display="${esc(d.key)}"
+      ${S.picking ? "" : `data-id="${items[0].id}"`} data-on="${all ? 0 : 1}" aria-pressed="${all || !count ? all : "mixed"}"
+      aria-label="${label}" title="${label}"><span class="display-name">${esc(d.name)}</span>${S.picking ? `<span class="tnum">${count}/${items.length}</span>` : ""}</button>`;
+  });
+  return `<div class="row"><div class="what">${tr("Only on")}
+    <div class="hint">${tr("A display with its own list rotates through that instead.")}</div>
+    <div class="where">${buttons.join("")}</div></div></div>`;
+}
+
 // The inspector in select mode: what's ticked, and what can be done to all of it at once.
 function pickSideHtml() {
   const items = shownEntries().filter((e) => S.picked.has(e.id));
@@ -970,6 +1029,7 @@ function pickSideHtml() {
       <div class="side-acts">
         <button class="btn block press" data-act="pickRotation" data-on="1" ${none || inRot === n ? "disabled" : ""}>${ICON.cycle}${tr("Add to rotation")}</button>
         <button class="btn block press" data-act="pickRotation" data-on="0" ${!inRot ? "disabled" : ""}>${tr("Take out of rotation")}</button>
+        ${!none && perDisplayLists() ? `<div class="card">${displayRotationRow(items)}</div>` : ""}
         <button class="btn block danger press" data-act="pickDelete" ${none ? "disabled" : ""}>${ICON.trash}${none ? tr("Delete") : tr("Delete {n}", { n })}</button>
       </div>
       <div class="group">
@@ -1087,6 +1147,7 @@ function wsPercent(id) {
   return p ? (p[1] ? Math.floor((p[0] * 100) / p[1]) : 0) : null;
 }
 const wsWaiting = (id) => (wsPercent(id) !== null ? tr("Downloading {p}%", { p: wsPercent(id) }) : tr("Waiting for Steam"));
+const wsProgress = (id) => `<span data-download="${esc(id)}">${esc(wsWaiting(id))}</span>`;
 const wsKindLabel = (i) => (i.kind === "web" ? "HTML" : i.kind === "scene" ? tr("Scene") : tr("Video"));
 // "3840 x 2160" -> resLabel's "4K"; odd tags like "Ultrawide 3440 x 1440" still parse.
 function wsRes(i) {
@@ -1097,11 +1158,11 @@ function wsRes(i) {
 function wsTileHtml(i, sel) {
   const lib = wsLib(i.id);
   const res = wsRes(i);
-  const state = lib ? tr("In your library") : wsPending(i.id) ? wsWaiting(i.id) : "";
+  const state = lib ? esc(tr("In your library")) : wsPending(i.id) ? wsProgress(i.id) : "";
   return `<button class="tile ${sel ? "sel" : ""}" data-act="wsSelect" data-id="${i.id}" data-key="w-${i.id}">
     <div class="thumb">
       ${i.preview ? `<img src="${esc(wsThumb(i.preview))}" loading="lazy" draggable="false" onerror="this.remove()">` : `<div class="ph ${i.kind}"><span>${i.kind === "web" ? "&lt;/&gt;" : esc(wsKindLabel(i))}</span></div>`}
-      ${state ? `<span class="pill tl"><span class="dot ${lib ? "playing" : "paused"}"></span>${esc(state)}</span>` : ""}
+      ${state ? `<span class="pill tl"><span class="dot ${lib ? "playing" : "paused"}"></span>${state}</span>` : ""}
       ${res ? `<span class="pill br">${res}</span>` : ""}
     </div>
     <div class="t-name">${esc(i.title)}</div>
@@ -1129,7 +1190,7 @@ function wsModalHtml(i) {
   let acts;
   if (lib) acts = `<button class="btn pri press" data-act="wsShow" data-item="${lib}">${ICON.library}${tr("Show in the library")}</button>`;
   else if (w.view === "steam") acts = `<button class="btn pri press" data-act="wsAdd" data-id="${i.id}">${ICON.plus}${tr("Add to library")}</button>`;
-  else if (pending) acts = `<button class="btn pri press" disabled>${ICON.download}${esc(wsWaiting(i.id))}</button>
+  else if (pending) acts = `<button class="btn pri press" disabled>${ICON.download}${wsProgress(i.id)}</button>
       <button class="btn press" data-act="wsOpenSteam" data-id="${i.id}">${tr("Open in Steam")}</button>`;
   else acts = `<button class="btn pri press" data-act="wsSubscribe" data-id="${i.id}">${ICON.download}${tr("Download")}</button>`;
   if (!lib && w.view !== "steam") acts += `<button class="btn press" data-act="wsAdd" data-id="${i.id}">${tr("Already downloaded? Add it now")}</button>`;
@@ -1150,7 +1211,7 @@ function wsModalHtml(i) {
         <button class="btn sm icon press dlg-x" data-act="wsClose" title="${esc(tr("Close"))}" aria-label="${esc(tr("Close"))}">${ICON.close}</button>
       </div>
       <div class="dlg-info">
-        <div class="badges">${lib || pending ? `<span class="badge"><span class="dot ${lib ? "playing" : "paused"}"></span>${esc(lib ? tr("In your library") : wsWaiting(i.id))}</span>` : ""}${badges.map((b) => `<span class="badge">${esc(b)}</span>`).join("")}</div>
+        <div class="badges">${lib || pending ? `<span class="badge"><span class="dot ${lib ? "playing" : "paused"}"></span>${lib ? esc(tr("In your library")) : wsProgress(i.id)}</span>` : ""}${badges.map((b) => `<span class="badge">${esc(b)}</span>`).join("")}</div>
         <div class="dlg-title" title="${esc(i.title)}">${esc(i.title)}</div>
         <div class="dlg-meta">${esc(meta)}</div>
         ${desc ? `<div class="dlg-desc">${esc(desc)}</div>` : ""}
@@ -1426,8 +1487,67 @@ function setLang(lang) {
   translateStatic();
 }
 
+// A full snapshot can take longer to deliver than a later status or progress event.
+// Keep the latest partial views until a newer full snapshot covers them.
+let latestPlayback, latestTransfers;
+function setPlayback({ paused, displays }) {
+  S.state.paused = paused;
+  S.state.displays = displays;
+}
+
+function setTransfers({ converting, downloads }) {
+  S.state.converting = converting;
+  S.state.workshop.progress = downloads;
+}
+
+function acceptState(state) {
+  if (state.revision < S.state?.revision) return false;
+  S.state = state;
+  if (latestPlayback?.revision > state.revision) setPlayback(latestPlayback);
+  else latestPlayback = null;
+  if (latestTransfers?.revision > state.revision) setTransfers(latestTransfers);
+  else latestTransfers = null;
+  return true;
+}
+
+listen("transfers", ({ payload }) => {
+  if (payload.revision < S.state?.revision || payload.revision < latestTransfers?.revision) return;
+  latestTransfers = payload;
+  if (!S.state) return;
+  const before = S.state.converting;
+  setTransfers(payload);
+  if (S.tab === "workshop") {
+    for (const label of document.querySelectorAll("[data-download]")) {
+      label.textContent = wsWaiting(label.dataset.download);
+    }
+  } else if (S.tab === "library") {
+    const id = $("#page .side .name-in")?.dataset.id;
+    if (id && before?.[id] !== payload.converting[id]) render();
+  }
+});
+
+listen("playback", ({ payload }) => {
+  if (payload.revision < S.state?.revision || payload.revision < latestPlayback?.revision) return;
+  latestPlayback = payload;
+  if (!S.state) return;
+  const changed = library().setDisplays(payload.displays);
+  setPlayback(payload);
+  if (!changed && S.tab !== "displays") {
+    renderScreens();
+    if (S.tab !== "library") return;
+    for (const dot of document.querySelectorAll("[data-live-id]")) {
+      const display = liveOn(dot.dataset.liveId)[0];
+      if (display) dot.className = `dot ${display.status}`;
+    }
+    return;
+  }
+  navState = null;
+  prunePicks();
+  render();
+});
+
 listen("state", (e) => {
-  S.state = e.payload;
+  if (!acceptState(e.payload)) return;
   setLang(S.state.lang);
   prunePicks();
   if (!S.state.items.length) leavePicking();
@@ -1453,7 +1573,7 @@ listen("tauri://drag-drop", async (e) => {
 (async () => {
   const [state, upd] = await Promise.all([invoke("get_state"), invoke("update_state")]);
   // An event that arrived meanwhile is newer than these.
-  S.state ??= state;
+  if (!S.state || state.revision > S.state.revision) acceptState(state);
   S.upd ??= upd;
   document.body.classList.add("os-" + S.state.platform);
   LANG = S.state.lang;

@@ -246,6 +246,8 @@ main { flex: 1; min-width: 0; display: flex; }
 .side-acts { display: flex; flex-direction: column; gap: 8px; margin-top: 14px; }
 .where { display: flex; flex-wrap: wrap; gap: 6px; }
 .where .btn { flex: 1 1 auto; }
+.where .btn[data-act="displayRotation"] { min-width: 0; max-width: 100%; }
+.where .display-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .group { margin-top: 18px; }
 .group-label { color: var(--dim); font-size: 12px; font-weight: 500; margin-bottom: 6px; }
 .card { border-radius: var(--r-xl); box-shadow: inset 0 0 0 1px var(--border); background: var(--card); }

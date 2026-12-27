@@ -43,3 +43,31 @@ and cover the parts that don't need a GPU: the texture and LZ4 readers, the shad
 frame clock, and the limits on scripts and particles. They also load small scenes from start to finish
 against a stand-in WebGL, which catches a broken load path but not wrong drawing. `.github/workflows/check.yml` runs both suites
 on Windows for every push to `main`, along with `cargo audit`.
+
+### Performance and rendering checks
+
+The optional browser checks run offline in headless Edge with synthetic data and a simulated IPC
+bridge. They leave the desktop and the user's library alone. In PowerShell, install the browser
+driver in a temporary folder, then run the checks from the repository root.
+
+```powershell
+$tools = Join-Path $env:TEMP "backdrop-checks"
+npm install --prefix $tools --no-save playwright-core@1.56.1
+node scripts/library-check.mjs --modules $tools --items 3000 --runs 11
+node scripts/player-check.mjs --modules $tools
+```
+
+The library check reports median interaction times after a warm-up. It includes style and layout
+and excludes thumbnail decoding and IPC transport. Use `--benchmark --ui <path-to-app/ui>` to
+measure a different revision without testing controls that revision may lack. Keep the browser,
+item count, run count and machine load comparable. The player check samples WebGL2 pixels for
+static and animated scenes, checks cursor particles, and exercises pause, resume and scene disposal.
+
+Run the native comparison separately. It creates a temporary 512-item library, compares serial
+and parallel metadata reads, checks that the old and new snapshot JSON agree, and times both
+snapshot paths against the same files. It reports medians after warming the filesystem cache.
+The measurements exclude process startup, IPC and screen drawing.
+
+```sh
+cargo test --locked --release --lib library_snapshot_timings -- --ignored --nocapture
+```

@@ -490,7 +490,7 @@ impl Engine {
             changed
         };
         if changed {
-            core.emit_state();
+            core.emit_playback();
         }
         if covered_changed {
             // Apply the new pause state right away rather than a second later.

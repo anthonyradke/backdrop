@@ -38,7 +38,8 @@ try {
     };
     const update = { current: "1.0.0" };
     const events = {};
-    window.fixture = { state, events, update, thumbs: [], edits: [] };
+    window.fixture = { state, events, update, thumbs: [], edits: [], renames: [] };
+    window.confirm = (msg) => { window.fixture.confirmed = msg; return false; };
     window.__TAURI__ = {
       window: { getCurrentWindow: () => ({}) }, event: { listen: (name, fn) => { events[name] = fn; } },
       core: {
@@ -51,6 +52,7 @@ try {
               jpeg: [args.data, args.poster].every((v) => v.startsWith("data:image/jpeg;base64,")) });
           }
           if (name === "set_in_display_rotation") window.fixture.edits.push(args);
+          if (name === "rename_item") window.fixture.renames.push(args);
           if (name === "update_settings") {
             state.config = { ...state.config, ...args.patch };
             events.state({ payload: { ...state } });
@@ -88,7 +90,13 @@ try {
     const search = sample((i) => query(i % 2 ? "forest" : "ocean"));
     query("");
     const refresh = sample((i) => events.state({ payload: { ...state, paused: Boolean(i % 2), items: state.items.slice() } }));
-    return { tiles, medianMs: { select, progress, search, refresh } };
+    const playback = sample((i) => {
+      const paused = Boolean(i % 2);
+      const displays = state.displays.map((d) => ({ ...d, status: paused ? "paused" : "playing" }));
+      if (events.playback) events.playback({ payload: { paused, displays } });
+      else events.state({ payload: { ...state, paused, displays, items: state.items.slice() } });
+    });
+    return { tiles, medianMs: { select, progress, search, refresh, playback } };
   }, runs);
   console.log(JSON.stringify({ browser: browser.version(), count, runs, ...report }, null, 2));
   assert.deepEqual(errors, []);
@@ -101,11 +109,54 @@ try {
     const last = grid.locator(".tile").last();
     assert.ok(report.tiles < 50);
     assert.equal(await first.getAttribute("data-id"), id(0));
+    await first.click();
+    // Full events can finish serializing after a later pause or conversion update.
+    await page.evaluate(() => {
+      const { state, events } = window.fixture;
+      const items = state.items.slice();
+      items[0] = { ...items[0], codec: "hevc" };
+      const snapshot = (revision) => ({ ...state, revision, items, converting: {}, workshop: { ...state.workshop, progress: {} } });
+      events.state({ payload: snapshot(1) });
+      events.playback({ payload: { revision: 5, paused: true, displays: state.displays.map((d) => ({ ...d, status: "paused" })) } });
+      events.transfers({ payload: { revision: 6, converting: { [items[0].id]: 73 }, downloads: {} } });
+      events.state({ payload: snapshot(2) });
+      events.playback({ payload: { revision: 3, paused: false, displays: state.displays } });
+      events.transfers({ payload: { revision: 4, converting: {}, downloads: {} } });
+    });
+    assert.equal(await first.locator(".dot.paused").count(), 1);
+    assert.equal(await page.locator("#live .dot.paused").count(), 1);
+    assert.match(await page.locator(".side .warn").textContent(), /73%/);
+    await page.evaluate(() => {
+      const { state, events } = window.fixture;
+      events.state({ payload: { ...state, revision: 8, converting: {} } });
+      events.state({ payload: { ...state, revision: 7, items: [] } });
+    });
+    assert.equal(await first.locator(".dot.playing").count(), 1);
+    assert.equal(await page.locator(".side .warn").count(), 0);
+    for (const status of ["paused", "playing"]) {
+      await page.evaluate((status) => {
+        const { events, state } = window.fixture;
+        events.playback({ payload: { paused: status === "paused", displays: state.displays.map((d) => ({ ...d, status })) } });
+      }, status);
+      assert.equal(await first.locator(`.pill.tl .dot.${status}`).count(), 1);
+      assert.equal(await page.locator(`#screens .dot.${status}`).count(), 1);
+    }
     await first.focus();
     await page.keyboard.press("ArrowRight");
     assert.equal(await page.evaluate(() => document.activeElement.dataset.id), id(1));
+    await page.evaluate(() => {
+      const { state, events } = window.fixture;
+      const added = { ...state.items[0], id: "ffffffffffffffff", name: "New", added: 1900000000 };
+      events.state({ payload: { ...state, items: [added, ...state.items] } });
+    });
+    assert.equal(await page.evaluate(() => document.activeElement.dataset.id), id(1));
+    await page.keyboard.press("Delete");
+    assert.ok(await page.evaluate(() => window.fixture.confirmed.includes(window.fixture.state.items[1].name)));
+    await page.evaluate(() => window.fixture.events.state({ payload: { ...window.fixture.state } }));
     await page.keyboard.press("End");
     assert.equal(await page.evaluate(() => document.activeElement.dataset.id), id(count - 1));
+    await page.keyboard.press("Delete");
+    assert.ok(await page.evaluate(() => window.fixture.confirmed.includes(window.fixture.state.items.at(-1).name)));
     await page.keyboard.press("Enter");
     assert.equal(await page.locator(".name-in").getAttribute("data-id"), id(count - 1));
     await page.keyboard.press("Home");
@@ -131,6 +182,41 @@ try {
     await page.locator("#library-sort").selectOption("size");
     assert.equal(await first.getAttribute("data-id"), id(count - 1));
     await page.locator("#library-sort").selectOption("newest");
+    await first.click();
+    await page.locator("#library-cost").selectOption("unknown");
+    await page.locator(".name-in").fill("Edited title");
+    await page.evaluate(() => {
+      const { state, events } = window.fixture;
+      const items = state.items.slice();
+      items[0] = { ...items[0], cost: { level: "medium", ms: 4, fps: 30, dropped: 0 } };
+      events.state({ payload: { ...state, items } });
+    });
+    await search.focus();
+    assert.equal(await page.locator(".name-in").getAttribute("data-id"), id(1));
+    assert.equal(await page.locator(".name-in").inputValue(), "Ocean 1");
+    assert.ok(await page.evaluate(() => window.fixture.renames.every((r) => r.id === window.fixture.state.items[0].id)));
+    await page.evaluate(() => window.fixture.events.state({ payload: { ...window.fixture.state } }));
+    await page.locator("#library-cost").selectOption("all");
+    await first.click({ modifiers: ["Control"] });
+    await page.locator("#library-filter").selectOption("video");
+    await grid.locator(".tile").nth(2).click({ modifiers: ["Shift"] });
+    assert.equal(await page.locator(".side-title").textContent(), "3 selected");
+    await page.keyboard.press("Escape");
+    await page.locator("#library-filter").selectOption("live");
+    await first.click({ modifiers: ["Control"] });
+    await page.evaluate(() => {
+      const { state, events } = window.fixture;
+      events.playback({ payload: { paused: false, displays: [{ ...state.displays[0], item: state.items[4].id }] } });
+    });
+    assert.equal(await first.getAttribute("data-id"), id(4));
+    assert.equal(await first.getAttribute("aria-pressed"), "false");
+    assert.equal(await page.locator("[data-act=pickDelete]").isDisabled(), true);
+    await page.keyboard.press("Escape");
+    await page.evaluate(() => {
+      const { state, events } = window.fixture;
+      events.playback({ payload: { paused: false, displays: state.displays } });
+    });
+    assert.equal(await first.getAttribute("data-id"), id(0));
     await page.locator("#library-filter").selectOption("rotation");
     await first.click({ modifiers: ["Control"] });
     await grid.locator(".tile").nth(2).click({ modifiers: ["Shift"] });
@@ -141,6 +227,22 @@ try {
       events.state({ payload: { ...state } });
     });
     assert.equal(await page.locator(".side-title").textContent(), "2 selected");
+    await page.evaluate(() => {
+      const { state, events } = window.fixture;
+      state.displays.push({ ...state.displays[0], key: "two", name: "Vertical display", primary: false });
+      state.config.rotation.perDisplay = true;
+      state.config.rotation.displayPools = { one: [state.items[3].id], two: [state.items[3].id, state.items[6].id] };
+      events.state({ payload: { ...state } });
+    });
+    const display = (key) => page.locator(`[data-act="displayRotation"][data-display="${key}"]`);
+    assert.equal(await display("one").getAttribute("aria-pressed"), "mixed");
+    assert.equal(await display("two").getAttribute("aria-pressed"), "true");
+    await display("one").click();
+    await display("two").click();
+    assert.deepEqual(await page.evaluate(() => window.fixture.edits), [
+      { ids: [id(3), id(6)], display: "one", on: true },
+      { ids: [id(3), id(6)], display: "two", on: false },
+    ]);
     await page.keyboard.press("Escape");
     await page.locator("#library-filter").selectOption("all");
     const settle = () => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
@@ -202,13 +304,21 @@ try {
       const { state, events } = window.fixture;
       const items = state.items.slice();
       items[1] = { ...items[1], thumb: false, poster: false, width: null, height: null };
-      events.state({ payload: { ...state, items } });
-      events.state({ payload: { ...state, items: items.map((item) => ({ ...item })) } });
+      const displays = [{ ...state.displays[0], item: items[1].id }];
+      events.state({ payload: { ...state, displays, items } });
+      events.state({ payload: { ...state, displays, items: items.map((item) => ({ ...item })) } });
     });
     await page.waitForFunction(() => window.fixture.thumbs.length);
     await settle();
     assert.deepEqual(await page.evaluate(() => window.fixture.thumbs), [{ id: id(1), width: 1, height: 1, jpeg: true }]);
     assert.equal(await grid.locator(`[data-id="${id(1)}"] img`).count(), 1);
+    assert.equal(await page.locator("#screens .art img").count(), 1);
+    const missing = grid.locator(`[data-id="${id(5)}"] img`);
+    await missing.dispatchEvent("error");
+    await page.waitForFunction(() => window.fixture.thumbs.length === 2);
+    await settle();
+    assert.equal(await page.evaluate(() => window.fixture.thumbs[1].id), id(5));
+    assert.ok((await missing.getAttribute("src")).match(/\?v=[1-9]\d*$/));
     await search.fill("ocean 1x1");
     assert.equal(await first.getAttribute("data-id"), id(1));
     assert.deepEqual(errors, []);

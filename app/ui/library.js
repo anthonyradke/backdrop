@@ -14,21 +14,42 @@ class LibraryIndex {
     this.state = state;
     this.byId = new Map();
     this.rotation = new Set(state.config.rotation.pool);
-    this.live = new Map();
-    for (const d of state.displays) {
-      if (!d.item) continue;
-      if (!this.live.has(d.item)) this.live.set(d.item, []);
-      this.live.get(d.item).push(d);
-    }
+    this.displayPools = new Map();
     this.counts = Object.fromEntries(Object.keys(LIBRARY_FILTERS).map((key) => [key, 0]));
     this.counts.all = state.items.length;
     for (const item of state.items) {
       this.byId.set(item.id, item);
       this.counts[item.kind]++;
       if (this.rotation.has(item.id)) this.counts.rotation++;
-      if (this.live.has(item.id)) this.counts.live++;
     }
+    this.setDisplays(state.displays);
     this.newest = [...state.items].sort((a, b) => b.added - a.added || a.name.localeCompare(b.name) || a.id.localeCompare(b.id));
+  }
+
+  setDisplays(displays) {
+    // Pausing or resuming leaves the library order, display buttons and live filter intact.
+    const same = this.displays?.length === displays.length && displays.every((d, i) => {
+      const prev = this.displays[i];
+      return d.key === prev.key && d.name === prev.name && d.primary === prev.primary && d.item === prev.item;
+    });
+    this.displays = displays;
+    if (same) this.live.clear();
+    else this.live = new Map();
+    for (const d of displays) {
+      if (!d.item || !this.byId.has(d.item)) continue;
+      if (!this.live.has(d.item)) this.live.set(d.item, []);
+      this.live.get(d.item).push(d);
+    }
+    this.counts.live = this.live.size;
+    if (!same && this.last?.filter === "live") this.last = null;
+    return !same;
+  }
+
+  displayPool(key) {
+    if (!this.displayPools.has(key)) {
+      this.displayPools.set(key, new Set(this.state.config.rotation.displayPools?.[key]));
+    }
+    return this.displayPools.get(key);
   }
 
   ordered(sort) {
@@ -117,7 +138,8 @@ class LibraryGrid {
   }
 
   update(items, hero, reset) {
-    const sameTiles = this.items === items && this.picking === S.picking;
+    const sameTiles = this.items === items && this.picking === S.picking && this.live === library().live;
+    this.live = library().live;
     this.items = items;
     this.hero = hero;
     this.picking = S.picking;
@@ -135,6 +157,12 @@ class LibraryGrid {
         } else tile.classList.toggle("sel", id === hero);
       }
     }
+  }
+
+  select(tile) {
+    this.hero = tile.dataset.id;
+    this.grid.querySelector(".sel")?.classList.remove("sel");
+    tile.classList.add("sel");
   }
 
   measure() {
@@ -164,6 +192,7 @@ class LibraryGrid {
     const range = tileWindow(items.length, this.columns, this.stride, top, this.height);
     const { start, end, before, after } = range;
     if (!force && start === this.start && end === this.end) return;
+    const focusId = force && grid.contains(document.activeElement) && document.activeElement.closest(".tile")?.dataset.id;
     const html = (a, b) => items.slice(a, b).map((e) => tileHtml(e, e.id === this.hero)).join("");
     grid.style.paddingBlock = `${before}px ${after}px`;
     if (force || start >= this.end || end <= this.start) {
@@ -177,6 +206,11 @@ class LibraryGrid {
     }
     this.start = start;
     this.end = end;
+    // An import can shift the focused tile to a different row or out of the
+    // mounted window. Keyboard actions must keep targeting that wallpaper.
+    if (focusId && document.activeElement.dataset.id !== focusId) {
+      this.reveal(items.findIndex((e) => e.id === focusId), true);
+    }
   }
 
   // Focus a result even when its row has not been created yet.

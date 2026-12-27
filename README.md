@@ -34,6 +34,7 @@ Wallpapers
 
 Displays and playback
 - A separate wallpaper per display, the same one on every display, or one spanned across all of them.
+- A scene frame limit of 15, 20, 24, 30 (default) or 60 fps. Lowering it saves work without slowing the animation.
 - Fill, fit, fit-height, stretch and center scaling, playback speed from 0.5× to 2×, optional audio.
 - Playback pauses when a window covers the wallpaper, when another app is in front, on battery, with battery
   saver on, and while the screen is locked. Chosen programs (a game, a screen recorder) can pause or mute
@@ -45,11 +46,15 @@ Displays and playback
 - A schedule: at set times of day, a chosen wallpaper on all displays or on one.
 
 Library
+- Press Ctrl+F to combine search terms like `4k h264`, filter by playback cost, or sort by name, date, size
+  or resolution. Enter moves focus to the first match. Use the arrow keys, Home, End or Page Up and Page Down
+  to move through the grid.
 - A grid with resolution badges and codec details, and a warning on HEVC and ProRes files, which WebView2 can't
   play.
 - What each wallpaper costs to show (light, medium or heavy), measured while it plays, with heavy ones marked
   in the grid.
-- Multi-select for deleting wallpapers or changing their rotation in bulk.
+- Ctrl-click to select wallpapers and Shift-click to select a range. Change the shared rotation list or a
+  display's own list in bulk. Filtering drops hidden items from the selection.
 - A Workshop tab that browses the Wallpaper Engine Steam Workshop by genre and adds items to the library. Steam
   does the downloading, and updates it downloads later replace the library's copy. Anime is filtered out of
   browsing, and single items or creators can be hidden.
@@ -137,7 +142,7 @@ releases and running the app locally.
 
 - WebView2 can't decode HEVC or ProRes. The library converts such a video to H.264 with FFmpeg, which it
   installs through winget on request; Backdrop doesn't ship FFmpeg itself.
-- Scenes run at 30 fps with simple point lighting. Application wallpapers aren't supported, because they would
+- Scenes use simple point lighting. Application wallpapers aren't supported, because they would
   mean running downloaded programs.
 - The still frame covers the desktop wallpaper only; the lock screen keeps its own image.
 - With mixed display scaling, the player on a secondary display renders at the primary display's scale, so video
