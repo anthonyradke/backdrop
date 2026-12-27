@@ -25,4 +25,5 @@ this list into the release notes and empties it for the next batch.
 - Detect fullscreen windows that cover multiple displays and skip unnecessary desktop checks.
 - Apply daily schedules after sleep and skip unavailable or unsupported wallpapers during rotation and scheduling.
 - Resolve scheduled changes before startup, wake and timer rotation to avoid switching wallpapers twice.
+- Bring the library forward when Backdrop is launched again, including while it is still starting in the tray.
 

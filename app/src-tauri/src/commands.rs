@@ -11,7 +11,6 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_dialog::DialogExt;
-use tauri_plugin_opener::OpenerExt;
 
 #[tauri::command]
 pub fn get_state(core: State<'_, Core>) -> StateView {
@@ -424,8 +423,8 @@ pub async fn install_ffmpeg(app: AppHandle) -> Result<(), String> {
 
 /// Opens ffmpeg.org's Windows builds in the browser, for installing FFmpeg by hand.
 #[tauri::command]
-pub fn open_ffmpeg_download(app: AppHandle) -> Result<(), String> {
-    app.opener().open_url(crate::transcode::DOWNLOAD_URL, None::<&str>).map_err(|e| e.to_string())
+pub fn open_ffmpeg_download() -> Result<(), String> {
+    open::that_detached(crate::transcode::DOWNLOAD_URL).map_err(|e| e.to_string())
 }
 
 /// Replaces the schedule: the times of day the wallpaper changes, each to a chosen wallpaper.
@@ -547,9 +546,8 @@ pub fn set_autostart(app: AppHandle, core: State<'_, Core>, on: bool) -> Result<
 }
 
 #[tauri::command]
-pub fn open_library_dir(app: AppHandle, core: State<'_, Core>) -> Result<(), String> {
-    let root = core.library.lock().unwrap().root.clone();
-    app.opener().open_path(root.to_string_lossy(), None::<&str>).map_err(|e| e.to_string())
+pub fn open_library_dir(core: State<'_, Core>) -> Result<(), String> {
+    open::that_detached(&core.root).map_err(|e| e.to_string())
 }
 
 /// A player window asking what it should show.
@@ -640,9 +638,7 @@ pub async fn workshop_subscribe(app: AppHandle, id: String) -> Result<&'static s
         Ok(()) => "background",
         Err(e) => {
             log(format!("workshop item {id}: can't download in the background ({e}); opening Steam"));
-            app.opener()
-                .open_url(format!("steam://url/CommunityFilePage/{id}"), None::<&str>)
-                .map_err(|e| format!("couldn't open Steam: {e}"))?;
+            workshop_open_steam(&id)?;
             "steam"
         }
     };
@@ -654,22 +650,28 @@ pub async fn workshop_subscribe(app: AppHandle, id: String) -> Result<&'static s
 
 /// Opens the item in the Steam client.
 #[tauri::command]
-pub fn workshop_open_steam(app: AppHandle, id: String) -> Result<(), String> {
-    if !workshop::valid_ws_id(&id) {
+pub fn workshop_open_steam(id: &str) -> Result<(), String> {
+    if !workshop::valid_ws_id(id) {
         return Err("bad id".into());
     }
-    app.opener().open_url(format!("steam://url/CommunityFilePage/{id}"), None::<&str>).map_err(|e| format!("couldn't open Steam: {e}"))
+    open::that_detached(format!("steam://url/CommunityFilePage/{id}")).map_err(|e| format!("couldn't open Steam: {e}"))
 }
 
 /// Opens the item's workshop page in the browser.
 #[tauri::command]
-pub fn workshop_open(app: AppHandle, id: String) -> Result<(), String> {
-    if !workshop::valid_ws_id(&id) {
+pub fn workshop_open(id: &str) -> Result<(), String> {
+    if !workshop::valid_ws_id(id) {
         return Err("bad id".into());
     }
-    app.opener()
-        .open_url(format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}"), None::<&str>)
-        .map_err(|e| e.to_string())
+    open::that_detached(format!("https://steamcommunity.com/sharedfiles/filedetails/?id={id}")).map_err(|e| e.to_string())
+}
+
+#[test]
+fn workshop_links_reject_invalid_ids_before_opening() {
+    for id in ["", "42/3", "43&key=value", " 42", "123456789012345678901"] {
+        assert_eq!(workshop_open(id).unwrap_err(), "bad id");
+        assert_eq!(workshop_open_steam(id).unwrap_err(), "bad id");
+    }
 }
 
 /// Imports an item Steam has already downloaded. Returns the library item id.

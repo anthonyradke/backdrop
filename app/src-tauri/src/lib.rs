@@ -3,6 +3,8 @@ mod commands;
 mod common;
 mod config;
 mod engine;
+#[cfg(windows)]
+mod instance;
 mod library;
 mod loopback;
 mod media;
@@ -417,10 +419,8 @@ pub fn run() {
     if args.get(1).is_some_and(|a| a == steamapi::HELPER_ARG) {
         std::process::exit(steamapi::helper(args.get(2).map(String::as_str)));
     }
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -473,9 +473,6 @@ pub fn run() {
             *app.state::<Core>().engine.lock().unwrap() = Some(tx);
             workshop::spawn(handle.clone());
 
-            if !std::env::args().any(|a| a == "--hidden") {
-                show_main(&handle);
-            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -524,17 +521,54 @@ pub fn run() {
             commands::install_update,
         ])
         .build(tauri::generate_context!())
-        .expect("error while building backdrop")
-        .run(|app, event| match event {
-            // Windows closing (including the last one) never quits; only the tray's Quit does.
-            RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
-            RunEvent::Exit => {
-                log("exiting");
-                transcode::stop_all();
-                platform::cleanup(app);
+        .expect("error while building backdrop");
+
+    // Claim the session before setup touches the library. The Steam helper bypasses this.
+    #[cfg(windows)]
+    let mut activations = instance::start(&app.config().identifier).expect("registering Backdrop in this session");
+    #[cfg(windows)]
+    if activations.is_none() {
+        app.cleanup_before_exit();
+        return;
+    }
+
+    let mut hidden = args.iter().any(|a| a == "--hidden");
+    app.run(move |app, event| match event {
+        RunEvent::Ready => {
+            // GTK forwards subsequent launches as another Ready event.
+            #[cfg(windows)]
+            if let Some(mut requests) = activations.take() {
+                // A launch during setup overrides --hidden. Later launches must enter
+                // through the event queue, outside WebView2's nested message loops.
+                if requests.try_recv().is_ok() {
+                    hidden = false;
+                }
+                let handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    while requests.recv().await.is_some() {
+                        let app = handle.clone();
+                        if handle.run_on_main_thread(move || show_main(&app)).is_err() {
+                            break;
+                        }
+                    }
+                });
             }
-            _ => {}
-        });
+            if !hidden {
+                show_main(app);
+            }
+            hidden = false;
+        }
+        // Windows closing (including the last one) never quits; only the tray's Quit does.
+        RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
+        RunEvent::Exit => {
+            log("exiting");
+            transcode::stop_all();
+            platform::cleanup(app);
+            #[cfg(windows)]
+            instance::stop();
+        }
+        _ => {}
+    });
 }
 
 #[cfg(test)]
