@@ -32,7 +32,7 @@ jobs:
         with:
           node-version: 22
       - name: Rust tests
-        run: cargo test --workspace
+        run: cargo test --locked --workspace
       - name: JavaScript tests
         shell: pwsh
         run: node --test (Get-ChildItem app/ui/tests/*.test.js).FullName
